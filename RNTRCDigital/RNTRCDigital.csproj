@@ -1,0 +1,35 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>Assets\CoopertralAppIcon.ico</ApplicationIcon>
+    <AssemblyName>Coopertral.RNTRCDigital</AssemblyName>
+    <RootNamespace>RNTRCDigital</RootNamespace>
+    <StartupObject>RNTRCDigital.Program</StartupObject>
+    <Version>1.0.81</Version>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\CoopertralAppIcon.png" />
+    <Resource Include="Assets\CoopertralLogoPage.png" />
+    <Content Include="email-destino.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="update-source.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4191.47" />
+    <PackageReference Include="PdfPig" Version="0.1.14" />
+    <PackageReference Include="Velopack" Version="1.2.0" />
+  </ItemGroup>
+
+</Project>

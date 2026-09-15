@@ -1,0 +1,8 @@
+.vs/
+**/bin/
+**/obj/
+tmp/
+artifacts/
+dist/
+releases/
+*.user

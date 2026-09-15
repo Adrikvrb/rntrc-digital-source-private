@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="CoopertralInstaller/CoopertralInstaller.csproj" />
+  <Project Path="RNTRCDigital/RNTRCDigital.csproj" />
+</Solution>

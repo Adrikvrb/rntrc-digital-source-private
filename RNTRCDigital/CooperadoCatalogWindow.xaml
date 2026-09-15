@@ -1,0 +1,142 @@
+<Window x:Class="RNTRCDigital.CooperadoCatalogWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Coopertral | Base de cooperados RNTRC"
+        Width="1080"
+        Height="680"
+        MinWidth="860"
+        MinHeight="520"
+        WindowStartupLocation="CenterOwner"
+        Background="{StaticResource CanvasBrush}">
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock FontSize="24" FontWeight="Bold" Text="Cooperados vinculados à ANTT" />
+                <TextBlock x:Name="SnapshotDetailsText"
+                           Margin="0,5,0,0"
+                           FontSize="11"
+                           Foreground="{StaticResource MutedText}" />
+            </StackPanel>
+            <Border Grid.Column="1"
+                    Padding="12,7"
+                    VerticalAlignment="Center"
+                    Background="#E8F4ED"
+                    CornerRadius="16">
+                <TextBlock x:Name="TotalText"
+                           FontSize="11"
+                           FontWeight="Bold"
+                           Foreground="{StaticResource SuccessBrush}" />
+            </Border>
+        </Grid>
+
+        <Grid Grid.Row="1" Margin="0,18,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="SearchTextBox"
+                     Height="40"
+                     Padding="12,7"
+                     VerticalContentAlignment="Center"
+                     Background="White"
+                     BorderBrush="#D8D9D4"
+                     BorderThickness="1"
+                     FontSize="13"
+                     TextChanged="SearchTextBox_TextChanged"
+                     ToolTip="Digite nome, CPF ou CNPJ" />
+            <TextBlock Margin="13,0,0,0"
+                       HorizontalAlignment="Left"
+                       VerticalAlignment="Center"
+                       IsHitTestVisible="False"
+                       Foreground="#969994"
+                       Text="Pesquisar por nome, CPF ou CNPJ">
+                <TextBlock.Style>
+                    <Style TargetType="TextBlock">
+                        <Setter Property="Visibility" Value="Collapsed" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding Text, ElementName=SearchTextBox}" Value="">
+                                <Setter Property="Visibility" Value="Visible" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TextBlock.Style>
+            </TextBlock>
+            <Button Grid.Column="1"
+                    Margin="12,0,0,0"
+                    Style="{StaticResource CompactActionButtonStyle}"
+                    Background="{StaticResource BrandYellow}"
+                    BorderBrush="#E0D516"
+                    Click="ExportButton_Click">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Margin="0,0,7,0"
+                               VerticalAlignment="Center"
+                               FontFamily="Segoe MDL2 Assets"
+                               Text="&#xE159;" />
+                    <TextBlock VerticalAlignment="Center" Text="EXPORTAR CSV" />
+                </StackPanel>
+            </Button>
+        </Grid>
+
+        <Border Grid.Row="2"
+                Background="White"
+                BorderBrush="{StaticResource LineBrush}"
+                BorderThickness="1"
+                CornerRadius="12">
+            <DataGrid x:Name="CooperadosGrid"
+                      Margin="1"
+                      AutoGenerateColumns="False"
+                      CanUserAddRows="False"
+                      CanUserDeleteRows="False"
+                      CanUserReorderColumns="True"
+                      CanUserResizeRows="False"
+                      EnableColumnVirtualization="True"
+                      EnableRowVirtualization="True"
+                      GridLinesVisibility="Horizontal"
+                      HeadersVisibility="Column"
+                      IsReadOnly="True"
+                      RowHeaderWidth="0"
+                      BorderThickness="0"
+                      AlternatingRowBackground="#FAFAF7"
+                      HorizontalGridLinesBrush="#ECECE7"
+                      SelectionMode="Single">
+                <DataGrid.Columns>
+                    <DataGridTextColumn Width="160"
+                                        Header="CPF/CNPJ"
+                                        Binding="{Binding FormattedDocument}" />
+                    <DataGridTextColumn Width="*"
+                                        MinWidth="280"
+                                        Header="NOME / RAZÃO SOCIAL"
+                                        Binding="{Binding Name}" />
+                    <DataGridTextColumn Width="150"
+                                        Header="NASCIMENTO"
+                                        Binding="{Binding BirthDate}" />
+                    <DataGridTextColumn Width="150"
+                                        Header="VÍNCULO"
+                                        Binding="{Binding LinkedAt}" />
+                </DataGrid.Columns>
+            </DataGrid>
+        </Border>
+
+        <Grid Grid.Row="3" Margin="0,12,0,0">
+            <TextBlock VerticalAlignment="Center"
+                       FontSize="10"
+                       Foreground="{StaticResource MutedText}"
+                       Text="O CSV contém a fotografia completa exibida nesta tela e pode ser aberto no Excel." />
+            <Button HorizontalAlignment="Right"
+                    Style="{StaticResource CompactActionButtonStyle}"
+                    Click="CloseButton_Click"
+                    Content="FECHAR" />
+        </Grid>
+    </Grid>
+</Window>

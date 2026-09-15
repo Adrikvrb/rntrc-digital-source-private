@@ -1,0 +1,3 @@
+# O catálogo e os pacotes são lidos diretamente dos arquivos públicos do último Release.
+# Esta rota não utiliza a API anônima do GitHub e evita o bloqueio por limite de consultas.
+https://github.com/Adrikvrb/coopertral-rntrc-releases/releases/latest/download

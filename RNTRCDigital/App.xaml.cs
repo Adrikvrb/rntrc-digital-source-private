@@ -1,0 +1,183 @@
+﻿using System.Configuration;
+using System.Data;
+using System.IO;
+using System.IO.Pipes;
+using System.Text;
+using System.Windows;
+
+namespace RNTRCDigital
+{
+    /// <summary>
+    /// Interaction logic for App.xaml
+    /// </summary>
+    public partial class App : Application
+    {
+        private const string SingleInstanceMutexName = @"Local\Coopertral.RNTRCDigital.SingleInstance";
+        private const string ActivationPipeName = "Coopertral.RNTRCDigital.Activation";
+        private Mutex? _singleInstanceMutex;
+        private CancellationTokenSource? _activationListenerCancellation;
+        private bool _ownsSingleInstanceMutex;
+
+        internal static bool IsShuttingDown { get; private set; }
+
+        protected override void OnStartup(StartupEventArgs e)
+        {
+            base.OnStartup(e);
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
+            _singleInstanceMutex = new Mutex(
+                initiallyOwned: true,
+                SingleInstanceMutexName,
+                out _ownsSingleInstanceMutex);
+            if (!_ownsSingleInstanceMutex)
+            {
+                SignalRunningInstance();
+                IsShuttingDown = true;
+                Shutdown();
+                return;
+            }
+
+            _activationListenerCancellation = new CancellationTokenSource();
+            _ = ListenForActivationAsync(_activationListenerCancellation.Token);
+
+            var startupWindow = new StartupWindow();
+            MainWindow = startupWindow;
+            startupWindow.Show();
+        }
+
+        internal void ShutdownApplication()
+        {
+            if (IsShuttingDown)
+            {
+                return;
+            }
+
+            IsShuttingDown = true;
+            Shutdown();
+        }
+
+        private static void SignalRunningInstance()
+        {
+            for (var attempt = 0; attempt < 8; attempt++)
+            {
+                try
+                {
+                    using var client = new NamedPipeClientStream(
+                        ".",
+                        ActivationPipeName,
+                        PipeDirection.Out,
+                        PipeOptions.Asynchronous);
+                    client.Connect(300);
+                    using var writer = new StreamWriter(client, Encoding.UTF8) { AutoFlush = true };
+                    writer.WriteLine("ACTIVATE");
+                    return;
+                }
+                catch
+                {
+                    Thread.Sleep(125);
+                }
+            }
+        }
+
+        private async Task ListenForActivationAsync(CancellationToken cancellationToken)
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await using var server = new NamedPipeServerStream(
+                        ActivationPipeName,
+                        PipeDirection.In,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous);
+                    await server.WaitForConnectionAsync(cancellationToken);
+                    using var reader = new StreamReader(server, Encoding.UTF8);
+                    var command = await reader.ReadLineAsync(cancellationToken);
+                    if (string.Equals(command, "ACTIVATE", StringComparison.Ordinal))
+                    {
+                        await Dispatcher.InvokeAsync(ActivateCurrentWindow);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch
+                {
+                    try
+                    {
+                        await Task.Delay(300, cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        private void ActivateCurrentWindow()
+        {
+            if (MainWindow is RNTRCDigital.MainWindow mainWindow)
+            {
+                mainWindow.RestoreFromBackground();
+                return;
+            }
+
+            var target = Windows
+                .OfType<Window>()
+                .FirstOrDefault(window => window.IsVisible) ?? MainWindow;
+            if (target is null)
+            {
+                return;
+            }
+
+            if (!target.IsVisible)
+            {
+                target.Show();
+            }
+
+            target.ShowInTaskbar = true;
+            if (target.WindowState == WindowState.Minimized)
+            {
+                target.WindowState = WindowState.Normal;
+            }
+
+            target.Activate();
+            target.Topmost = true;
+            target.Topmost = false;
+            target.Focus();
+        }
+
+        protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+        {
+            IsShuttingDown = true;
+            base.OnSessionEnding(e);
+        }
+
+        protected override void OnExit(ExitEventArgs e)
+        {
+            IsShuttingDown = true;
+            _activationListenerCancellation?.Cancel();
+            _activationListenerCancellation?.Dispose();
+            _activationListenerCancellation = null;
+            if (_ownsSingleInstanceMutex)
+            {
+                try
+                {
+                    _singleInstanceMutex?.ReleaseMutex();
+                }
+                catch (ApplicationException)
+                {
+                    // A instância já deixou de possuir o mutex durante o encerramento.
+                }
+            }
+
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
+            base.OnExit(e);
+        }
+    }
+
+}

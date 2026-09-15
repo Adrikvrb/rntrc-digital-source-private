@@ -1,0 +1,259 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using RNTRCDigital.Models;
+
+namespace RNTRCDigital.Services;
+
+public enum OutlookFailureKind { None, NotInstalled, NoProfile, InvalidRecipient, MissingPdf, InvalidPdf, Temporary, Uncertain, Permanent }
+public enum MailDeliveryState { Missing, Draft, Queued, Sent }
+public sealed record MailDeliveryObservation(MailDeliveryState State, string? EntryId = null);
+public interface IOutlookDeliverySession : IDisposable
+{
+    MailDeliveryObservation Inspect(EmailDeliveryRequest request);
+    void Submit(EmailDeliveryRequest request, MailDeliveryObservation observation, Action beforeSend);
+}
+public sealed class EmailDeliveryRequest
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public DateTime CreatedAt { get; set; } = DateTime.Now;
+    public string AttachmentPath { get; set; } = "";
+    public string AttachmentSha256 { get; set; } = "";
+    public bool SendWithoutAttachment { get; set; }
+    public string AttachmentWarning { get; set; } = "";
+    public string[] Recipients { get; set; } = [];
+    public RntrcVehicleEmailResult[] VehicleResults { get; set; } = [];
+    public RntrcFleetAuditResult? FleetAudit { get; set; }
+    public string GovUserName { get; set; } = "";
+    public string AnttSummary { get; set; } = "";
+    public string LastError { get; set; } = "";
+    public bool SubmissionStarted { get; set; }
+    public bool Confirmed { get; set; }
+    public OutlookFailureKind FailureKind { get; set; }
+    public string Subject => OutlookEmailService.BuildSubject(VehicleResults) + " [RNTRC-" + Id + "]";
+}
+
+public sealed class EmailDeliveryStore
+{
+    private readonly string _root;
+    public EmailDeliveryStore(string? root = null)
+    {
+        _root = root ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Coopertral", "RNTRCDigital", "EmailsPendentes");
+    }
+    public void Save(EmailDeliveryRequest request)
+    {
+        Directory.CreateDirectory(_root);
+        if (!Guid.TryParseExact(request.Id, "N", out _)) throw new InvalidDataException("Identificador de envio inválido.");
+        var target = Path.Combine(_root, request.Id + ".json");
+        var temporary = target + ".tmp";
+        File.WriteAllText(temporary, JsonSerializer.Serialize(request));
+        File.Move(temporary, target, true);
+    }
+    public IReadOnlyList<EmailDeliveryRequest> LoadPending()
+    {
+        if (!Directory.Exists(_root)) return [];
+        var result = new List<EmailDeliveryRequest>();
+        foreach (var file in Directory.EnumerateFiles(_root, "*.json"))
+        {
+            // Uma pendência ilegível deve ser mostrada ao usuário, nunca desaparecer silenciosamente.
+            var request = JsonSerializer.Deserialize<EmailDeliveryRequest>(File.ReadAllText(file))
+                ?? throw new InvalidDataException("Não foi possível ler a pendência de e-mail: " + file);
+            if (!request.Confirmed) result.Add(request);
+        }
+        return result.OrderBy(item => item.CreatedAt).ToArray();
+    }
+}
+
+public static class SafeError
+{
+    public static string Message(Exception error) =>
+        Sanitize(error.GetBaseException().Message) + $" (código 0x{error.GetBaseException().HResult:X8})";
+
+    public static string Sanitize(string? text)
+    {
+        var value = text ?? "";
+        value = Regex.Replace(value, @"(?im)\b(authorization|proxy-authorization|cookie|set-cookie)\s*[:=][^\r\n]*",
+            "$1: [REMOVIDO]");
+        value = Regex.Replace(value, """(?i)\b(password|passwd|senha(?:\s+de\s+app)?|app[_ -]?password|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|token|secret)\b["']?\s*[:=]\s*("[^"]*"|'[^']*'|[^\s;,]+)""",
+            "$1=[REMOVIDO]");
+        value = Regex.Replace(value, @"(?i)Bearer\s+\S+", "Bearer [REMOVIDO]");
+        value = Regex.Replace(value, @"(?i)(https?://)[^\s/@]+:[^\s/@]+@", "$1[REMOVIDO]@");
+        value = Regex.Replace(value, @"(?i)(https?://[^\s?]+)\?[^\s]+", "$1?[REMOVIDO]");
+        return value;
+    }
+}
+
+public sealed class OutlookDeliveryException(OutlookFailureKind kind, string message) : Exception(message)
+{
+    public OutlookFailureKind Kind { get; } = kind;
+}
+
+public sealed class EmailDeliveryService
+{
+    private static readonly SemaphoreSlim SendGate = new(1, 1);
+    private readonly EmailDeliveryStore _store;
+    private readonly Func<IOutlookDeliverySession> _openSession;
+    private readonly Action<TimeSpan> _delay;
+    public EmailDeliveryService(EmailDeliveryStore? store = null,
+        Func<IOutlookDeliverySession>? openSession = null, Action<TimeSpan>? delay = null)
+    {
+        _store = store ?? new EmailDeliveryStore();
+        _openSession = openSession ?? (() => new OutlookComDeliverySession());
+        _delay = delay ?? Thread.Sleep;
+    }
+
+    public async Task<OutlookSendResult> SendAsync(EmailDeliveryRequest request)
+    {
+        await SendGate.WaitAsync();
+        try
+        {
+            var completion = new TaskCompletionSource<OutlookSendResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new Thread(() =>
+            {
+                try { completion.SetResult(Send(request)); }
+                catch (Exception ex) { completion.SetException(ex); }
+            }) { IsBackground = true, Name = "RNTRC Outlook" };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            return await completion.Task;
+        }
+        finally { SendGate.Release(); }
+    }
+
+    // Usado também pelos testes com uma caixa postal simulada, sem Outlook ou ANTT.
+    public OutlookSendResult Send(EmailDeliveryRequest request)
+    {
+        if (request.Confirmed)
+            return new(true, !request.SendWithoutAttachment, "Envio já confirmado. Nenhum novo e-mail foi criado.");
+        try
+        {
+            if (!request.SendWithoutAttachment)
+            {
+                ValidatePdf(request);
+            }
+            else
+            {
+                request.AttachmentPath = "";
+                request.AttachmentSha256 = "";
+            }
+            if (request.Recipients.Length == 0)
+                throw new OutlookDeliveryException(OutlookFailureKind.InvalidRecipient, "Nenhum destinatário foi configurado para o extrato.");
+            _store.Save(request); // Persistir antes de qualquer efeito no Outlook.
+        }
+        catch (Exception ex) { return Fail(request, ex); }
+
+        Exception? lastError = null;
+        for (var attempt = 1; attempt <= 5; attempt++)
+        {
+            var submissionCallInProgress = false;
+            try
+            {
+                using var session = _openSession();
+                var observation = session.Inspect(request); // Consulta obrigatória antes de cada tentativa.
+                if (observation.State == MailDeliveryState.Sent) return Confirm(request);
+                if (observation.State == MailDeliveryState.Queued)
+                    return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
+                        "O Outlook mantém este e-mail na Caixa de Saída. O envio ainda não foi confirmado em Itens Enviados; nenhuma cópia foi criada."));
+                if (request.SubmissionStarted)
+                    return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
+                        "Uma tentativa já foi entregue ao Outlook, mas não foi localizada em Itens Enviados. " +
+                        "A aceitação é incerta; o reenvio foi bloqueado para evitar duplicidade. " + request.LastError));
+
+                submissionCallInProgress = true;
+                session.Submit(request, observation, () =>
+                {
+                    request.SubmissionStarted = true;
+                    _store.Save(request); // Inclui falha/encerramento imediatamente após mail.Send().
+                });
+                submissionCallInProgress = false;
+                for (var check = 0; check < 12; check++)
+                {
+                    _delay(TimeSpan.FromSeconds(1));
+                    observation = session.Inspect(request);
+                    if (observation.State == MailDeliveryState.Sent) return Confirm(request);
+                }
+                return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
+                    "O Outlook recebeu o comando de envio, mas não confirmou este e-mail em Itens Enviados. " +
+                    "O PDF está preservado. Use Tentar enviar o e-mail novamente para verificar a confirmação."));
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                request.LastError = SafeError.Message(ex);
+                // Apenas RPC rejeitado/ocupado garante que o comando não foi aceito.
+                if (submissionCallInProgress && request.SubmissionStarted && IsRejectedCall(ex)) request.SubmissionStarted = false;
+                request.FailureKind = Classify(ex);
+                _store.Save(request);
+                if (request.FailureKind != OutlookFailureKind.Temporary || attempt == 5) break;
+                _delay(TimeSpan.FromMilliseconds(750 * attempt));
+            }
+        }
+        // Mesmo depois de erro definitivo ou na última tentativa, conferir a possível aceitação.
+        if (request.SubmissionStarted)
+        {
+            try
+            {
+                using var session = _openSession();
+                if (session.Inspect(request).State == MailDeliveryState.Sent) return Confirm(request);
+            }
+            catch (Exception checkError)
+            {
+                request.LastError += " Consulta de Itens Enviados: " + SafeError.Message(checkError);
+            }
+            return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
+                "O envio não pôde ser confirmado. " + request.LastError));
+        }
+        return Fail(request, lastError ?? new InvalidOperationException("Falha de envio sem detalhe retornado pelo Outlook."));
+    }
+
+    private OutlookSendResult Confirm(EmailDeliveryRequest request)
+    {
+        request.Confirmed = true;
+        request.LastError = "";
+        request.FailureKind = OutlookFailureKind.None;
+        _store.Save(request);
+        return request.SendWithoutAttachment
+            ? new(true, false,
+                "E-mail com os resultados confirmado em Itens Enviados do Outlook, sem o PDF do extrato. Lote " + request.Id + ".")
+            : new(true, true, "Envio com PDF confirmado em Itens Enviados do Outlook. Lote " + request.Id + ".");
+    }
+    private OutlookSendResult Fail(EmailDeliveryRequest request, Exception error)
+    {
+        request.LastError = SafeError.Message(error);
+        request.FailureKind = Classify(error);
+        try { _store.Save(request); }
+        catch (Exception storeError) { request.LastError += " Falha ao preservar a pendência: " + SafeError.Message(storeError); }
+        return new(false, false, request.LastError, request.FailureKind,
+            request.SubmissionStarted || request.FailureKind == OutlookFailureKind.Uncertain);
+    }
+    private static void ValidatePdf(EmailDeliveryRequest request)
+    {
+        if (!File.Exists(request.AttachmentPath))
+            throw new OutlookDeliveryException(OutlookFailureKind.MissingPdf,
+                "O PDF não foi encontrado em " + request.AttachmentPath + ". Recupere o arquivo original antes do reenvio.");
+        using var stream = File.OpenRead(request.AttachmentPath);
+        Span<byte> signature = stackalloc byte[5];
+        if (stream.Read(signature) != 5 || !signature.SequenceEqual("%PDF-"u8))
+            throw new OutlookDeliveryException(OutlookFailureKind.InvalidPdf, "O arquivo preservado não contém um PDF válido.");
+        stream.Position = 0;
+        var hash = Convert.ToHexString(SHA256.HashData(stream));
+        if (request.AttachmentSha256.Length > 0 && request.AttachmentSha256 != hash)
+            throw new OutlookDeliveryException(OutlookFailureKind.InvalidPdf, "O PDF foi alterado desde a primeira tentativa. Reenvio bloqueado.");
+        request.AttachmentSha256 = hash;
+    }
+    private static bool IsRejectedCall(Exception ex) =>
+        ex.HResult is unchecked((int)0x80010001) or unchecked((int)0x8001010A);
+    public static OutlookFailureKind Classify(Exception ex) => ex switch
+    {
+        OutlookDeliveryException delivery => delivery.Kind,
+        FileNotFoundException => OutlookFailureKind.MissingPdf,
+        COMException com when com.HResult is unchecked((int)0x80040154) => OutlookFailureKind.NotInstalled,
+        COMException com when com.HResult is unchecked((int)0x8004010F) or unchecked((int)0x80040111) => OutlookFailureKind.NoProfile,
+        COMException com when com.HResult is unchecked((int)0x80070057) => OutlookFailureKind.InvalidRecipient,
+        COMException => OutlookFailureKind.Temporary,
+        _ => OutlookFailureKind.Permanent
+    };
+}
