@@ -279,6 +279,22 @@ public sealed class EmailDeliveryService
                     return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
                         "O Outlook mantém este e-mail na Caixa de Saída. Nenhuma nova cópia foi criada; o sistema continuará verificando os Itens Enviados."));
                 }
+                // Se a mensagem continua em Rascunhos, o Outlook comprovadamente
+                // ainda não a submeteu. Isso acontece principalmente quando o Outlook
+                // estava fechado e precisou inicializar durante a primeira tentativa.
+                //
+                // Nesse caso é seguro reutilizar o MESMO rascunho e chamar Send novamente,
+                // sem risco de criar uma segunda mensagem.
+                if (observation.State == MailDeliveryState.Draft &&
+                    request.SubmissionStarted)
+                {
+                    request.SubmissionStarted = false;
+                    request.RecoveryDraftPrepared = true;
+                    request.LastError = "";
+                    request.FailureKind = OutlookFailureKind.None;
+
+                    _store.Save(request);
+                }
                 if (request.SubmissionStarted && !allowExplicitResubmission)
                     return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
                         "Uma tentativa já foi entregue ao Outlook, mas não foi localizada em Itens Enviados. " +
@@ -301,11 +317,44 @@ public sealed class EmailDeliveryService
                     _store.Save(request); // Inclui falha/encerramento imediatamente após mail.Send().
                 });
                 submissionCallInProgress = false;
+                // Principalmente quando o Outlook acabou de ser iniciado pelo sistema,
+                // força o processamento da Caixa de Saída.
+                try
+                {
+                    session.RequestSynchronization();
+                }
+                catch (OutlookDeliveryException ex)
+                    when (ex.Kind == OutlookFailureKind.Temporary)
+                {
+                    // O Outlook pode ainda estar inicializando.
+                    // Não tratamos isso como falha do envio; a situação será verificada abaixo.
+                }
                 for (var check = 0; check < 12; check++)
                 {
                     _delay(TimeSpan.FromSeconds(1));
-                    observation = session.Inspect(request);
-                    if (observation.State == MailDeliveryState.Sent) return Confirm(request);
+                    if (observation.State == MailDeliveryState.Draft)
+                    {
+                        // O Outlook ainda não submeteu a mensagem.
+                        // Como ela continua sendo um rascunho não submetido,
+                        // podemos reutilizar a mesma mensagem na próxima tentativa.
+                        request.SubmissionStarted = false;
+                        request.RecoveryDraftPrepared = true;
+                        request.LastError =
+                            "O Outlook ainda estava inicializando e manteve temporariamente " +
+                            "a mensagem em Rascunhos.";
+
+                        request.FailureKind = OutlookFailureKind.Temporary;
+
+                        _store.Save(request);
+
+                        if (attempt < 5)
+                        {
+                            _delay(TimeSpan.FromSeconds(2));
+                            continue;
+                        }
+
+                        return PreserveDraftForRetry(request, session, observation);
+                    }
                 }
                 if (observation.State == MailDeliveryState.Draft)
                     return PreserveDraftForRetry(request, session, observation);
