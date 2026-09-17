@@ -386,23 +386,39 @@
                     <Button x:Name="OperationNavButton" Style="{StaticResource NavButtonActiveStyle}" Click="OperationNavButton_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Margin="0,0,12,0" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="&#xE7C3;" />
-                            <TextBlock Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="Nova operação" />
+                            <TextBlock FontSize="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="Inclusão/exclusão de placa" />
                         </StackPanel>
                     </Button>
-                    <Button x:Name="CooperadoNavButton" Visibility="Collapsed"
+                    <Button x:Name="CooperadoNavButton"
+                            Visibility="Collapsed"
                             Style="{StaticResource NavButtonStyle}" Click="CooperadoNavButton_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Margin="0,0,12,0" FontFamily="Segoe MDL2 Assets" FontSize="15"
                                        Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="&#xE716;" />
-                            <TextBlock Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="Cooperados" />
+                            <TextBlock FontSize="11" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="Inclusão/exclusão cooperado" />
                         </StackPanel>
                     </Button>
-                    <Button x:Name="HistoryNavButton" Style="{StaticResource NavButtonStyle}" Click="HistoryNavButton_Click">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Margin="0,0,12,0" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="&#xE81C;" />
-                            <TextBlock Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="Histórico local" />
-                        </StackPanel>
+                    <Button x:Name="HistoryNavButton" Style="{StaticResource NavButtonStyle}" HorizontalContentAlignment="Stretch"
+                            MouseEnter="HistoryMenu_MouseEnter" MouseLeave="HistoryMenu_MouseLeave">
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <TextBlock Margin="0,0,12,0" VerticalAlignment="Center" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="&#xE81C;" />
+                            <TextBlock Grid.Column="1" VerticalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="Histórico" />
+                            <TextBlock Grid.Column="2" Width="16" Margin="8,0,0,0" VerticalAlignment="Center" HorizontalAlignment="Right" TextAlignment="Center" FontFamily="Segoe MDL2 Assets" FontSize="11"
+                                       Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="&#xE76C;" />
+                        </Grid>
                     </Button>
+                    <Popup x:Name="HistoryMenuPopup" PlacementTarget="{Binding ElementName=HistoryNavButton}"
+                           Placement="Right" HorizontalOffset="6" AllowsTransparency="True" PopupAnimation="Fade" StaysOpen="True">
+                        <Border Padding="8" Background="White" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="10"
+                                MouseEnter="HistoryMenu_MouseEnter" MouseLeave="HistoryMenu_MouseLeave">
+                            <StackPanel Width="205">
+                                <Button Content="HISTÓRICO PLACAS" Style="{StaticResource NavButtonStyle}" Click="HistoryVehiclesMenuButton_Click" />
+                                <Button x:Name="HistoryCooperadosMenuButton" Content="HISTÓRICO COOPERADOS" Visibility="Collapsed"
+                                        Style="{StaticResource NavButtonStyle}" Click="HistoryCooperadosMenuButton_Click" />
+                            </StackPanel>
+                        </Border>
+                    </Popup>
                     <Button x:Name="QuickVehicleCatalogNavButton" Style="{StaticResource NavButtonStyle}"
                             Click="QuickVehicleCatalogNavButton_Click">
                         <StackPanel Orientation="Horizontal">
@@ -568,27 +584,65 @@
             <Border x:Name="PendingEmailAlert" Grid.Row="1" Visibility="Collapsed"
                     Margin="0,0,0,14" Padding="14" Background="#FFF1EF" BorderBrush="#C62828"
                     BorderThickness="2" CornerRadius="10">
-                <StackPanel>
-                    <TextBlock Text="ATENÇÃO — ENVIO DO EXTRATO PENDENTE" Foreground="#A51E1E" FontWeight="Bold" />
-                    <TextBlock x:Name="PendingEmailStorageError" TextWrapping="Wrap" />
-                    <ScrollViewer MaxHeight="210" VerticalScrollBarVisibility="Auto">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="ATENÇÃO — ENVIO DO EXTRATO PENDENTE" Foreground="#A51E1E" FontWeight="Bold" />
+                        <Button Grid.Column="1" Width="28" Height="28" Margin="10,-6,-6,0"
+                                HorizontalAlignment="Right" VerticalAlignment="Top"
+                                Background="Transparent" BorderThickness="0" Cursor="Hand"
+                                ToolTip="Fechar este aviso" Click="ClosePendingEmailAlert_Click">
+                            <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="#A51E1E" Text="&#xE711;" />
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="PendingEmailStorageError" Grid.Row="1" TextWrapping="Wrap" />
+                    <ScrollViewer Grid.Row="2" MaxHeight="210" VerticalScrollBarVisibility="Auto">
                         <ItemsControl x:Name="PendingEmailList">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <StackPanel Margin="0,9,0,4">
                                         <TextBlock Text="{Binding AnttSummary}" TextWrapping="Wrap" FontWeight="SemiBold" />
-                                        <TextBlock Text="Somente o envio do e-mail permanece pendente." TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding PendingDescription}" TextWrapping="Wrap" />
                                         <TextBlock Text="{Binding LastError}" TextWrapping="Wrap" Foreground="#A51E1E" />
-                                        <TextBlock Text="{Binding AttachmentPath, StringFormat=PDF preservado: {0}}" TextWrapping="Wrap" />
-                                        <Button Content="Tentar enviar o e-mail novamente" Click="RetryEmail_Click"
-                                                HorizontalAlignment="Left" Margin="0,7,0,0"
-                                                Style="{StaticResource CompactActionButtonStyle}" />
+                                        <TextBlock Text="{Binding AttachmentDescription}" TextWrapping="Wrap" />
+                                        <StackPanel Orientation="Horizontal" Margin="0,7,0,0">
+                                            <Button Content="{Binding RetryButtonText}" Click="RetryEmail_Click"
+                                                    HorizontalAlignment="Left">
+                                                <Button.Style>
+                                                    <Style TargetType="Button" BasedOn="{StaticResource CompactActionButtonStyle}">
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsRetrying}" Value="True">
+                                                                <Setter Property="IsEnabled" Value="False" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Button.Style>
+                                            </Button>
+                                            <ProgressBar Width="72" Height="5" Margin="10,0,0,0"
+                                                         VerticalAlignment="Center" IsIndeterminate="True">
+                                                <ProgressBar.Style>
+                                                    <Style TargetType="ProgressBar">
+                                                        <Setter Property="Visibility" Value="Collapsed" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsRetrying}" Value="True">
+                                                                <Setter Property="Visibility" Value="Visible" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </ProgressBar.Style>
+                                            </ProgressBar>
+                                        </StackPanel>
                                     </StackPanel>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
                     </ScrollViewer>
-                </StackPanel>
+                </Grid>
             </Border>
 
             <Grid x:Name="OperationView" Grid.Row="2">
@@ -807,6 +861,8 @@
             </Grid>
 
             <local:CooperadoView x:Name="CooperadoPanel" Grid.Row="2" Visibility="Collapsed" />
+
+            <local:CooperadoView x:Name="CooperadoHistoryPanel" Grid.Row="2" Visibility="Collapsed" />
 
             <Grid x:Name="HistoryView" Grid.Row="2" Visibility="Collapsed">
                 <Border Style="{StaticResource CardStyle}">

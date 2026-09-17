@@ -30,6 +30,7 @@ internal sealed class FleetExtractAuditService
     private readonly HistoryStorageService _historyStorageService;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly string _localSnapshotPath;
+    private readonly string _localAvailabilityGapPath;
     private readonly bool _useSharedStorage;
 
     public FleetExtractAuditService(
@@ -44,6 +45,9 @@ internal sealed class FleetExtractAuditService
             "RNTRCDigital",
             "AuditoriaFrota");
         _localSnapshotPath = localSnapshotPath ?? Path.Combine(localRoot, "frota-atual.json");
+        _localAvailabilityGapPath = Path.Combine(
+            Path.GetDirectoryName(_localSnapshotPath) ?? localRoot,
+            "extrato-indisponivel.json");
         _useSharedStorage = useSharedStorage;
     }
 
@@ -59,6 +63,7 @@ internal sealed class FleetExtractAuditService
             {
                 _historyStorageService.RefreshSharedConnection();
                 var previous = LoadMostRecentSnapshot();
+                var availabilityGap = LoadAvailabilityGap();
                 if (previous is null)
                 {
                     return new FleetAuditPreparation(
@@ -68,7 +73,9 @@ internal sealed class FleetExtractAuditService
                             CurrentVehicleCount: current.Vehicles.Count,
                             PreviousVehicleCount: 0,
                             UnexpectedRemovals: [],
-                            ExpectedRemovals: []),
+                            ExpectedRemovals: [],
+                            ComparisonCoverageWarning: BuildComparisonCoverageWarning(
+                                availabilityGap, previousSnapshot: null, current.CapturedAt)),
                         current);
                 }
 
@@ -99,7 +106,9 @@ internal sealed class FleetExtractAuditService
                         CurrentVehicleCount: current.Vehicles.Count,
                         PreviousVehicleCount: previous.Vehicles.Count,
                         UnexpectedRemovals: unexpected,
-                        ExpectedRemovals: expected),
+                        ExpectedRemovals: expected,
+                        ComparisonCoverageWarning: BuildComparisonCoverageWarning(
+                            availabilityGap, previous, current.CapturedAt)),
                     current);
             }
             finally
@@ -122,6 +131,39 @@ internal sealed class FleetExtractAuditService
         }
     }
 
+    public async Task<string> MarkExtractUnavailableAsync(string? reason)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            return await Task.Run(() =>
+            {
+                _historyStorageService.RefreshSharedConnection();
+                var now = DateTime.Now;
+                var existing = LoadAvailabilityGap();
+                var gap = new ExtractAvailabilityGap(
+                    existing?.StartedAt ?? now,
+                    now,
+                    SafeError.Sanitize(reason).Trim());
+                WriteAvailabilityGapAtomically(_localAvailabilityGapPath, gap);
+                var sharedPath = GetSharedAvailabilityGapPath();
+                if (sharedPath is not null)
+                {
+                    try { WriteAvailabilityGapAtomically(sharedPath, gap); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        return "O período sem extrato foi registrado neste computador; o OneDrive não aceitou a atualização agora.";
+                    }
+                }
+                return "O período sem emissão de extrato foi registrado para o próximo comparativo.";
+            });
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async Task<string> CommitAsync(StoredFleetSnapshot snapshot)
     {
         await _gate.WaitAsync();
@@ -134,6 +176,7 @@ internal sealed class FleetExtractAuditService
                 if (sharedPath is null)
                 {
                     WriteSnapshotAtomically(_localSnapshotPath, snapshot);
+                    TryDeleteAvailabilityGap(_localAvailabilityGapPath);
                     return "A fotografia da frota foi atualizada somente neste computador; o OneDrive não estava disponível.";
                 }
 
@@ -141,11 +184,14 @@ internal sealed class FleetExtractAuditService
                 {
                     WriteSnapshotAtomically(sharedPath, snapshot);
                     WriteSnapshotAtomically(_localSnapshotPath, snapshot);
+                    TryDeleteAvailabilityGap(GetSharedAvailabilityGapPath());
+                    TryDeleteAvailabilityGap(_localAvailabilityGapPath);
                     return "A fotografia compartilhada da frota foi atualizada.";
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     WriteSnapshotAtomically(_localSnapshotPath, snapshot);
+                    TryDeleteAvailabilityGap(_localAvailabilityGapPath);
                     return "A fotografia da frota foi salva localmente, mas o OneDrive não aceitou a atualização agora.";
                 }
             });
@@ -223,19 +269,11 @@ internal sealed class FleetExtractAuditService
 
     private StoredFleetSnapshot? LoadMostRecentSnapshot()
     {
+        var snapshots = new List<StoredFleetSnapshot>();
         var sharedPath = GetSharedSnapshotPath();
-        if (sharedPath is not null)
-        {
-            var sharedSnapshots = new List<StoredFleetSnapshot>();
-            TryLoadSnapshot(sharedPath, sharedSnapshots);
-            return sharedSnapshots
-                .OrderByDescending(snapshot => snapshot.CapturedAt)
-                .FirstOrDefault();
-        }
-
-        var localSnapshots = new List<StoredFleetSnapshot>();
-        TryLoadSnapshot(_localSnapshotPath, localSnapshots);
-        return localSnapshots
+        if (sharedPath is not null) TryLoadSnapshot(sharedPath, snapshots);
+        TryLoadSnapshot(_localSnapshotPath, snapshots);
+        return snapshots
             .OrderByDescending(snapshot => snapshot.CapturedAt)
             .FirstOrDefault();
     }
@@ -248,6 +286,60 @@ internal sealed class FleetExtractAuditService
                 "Controle",
                 "AuditoriaFrota",
                 "frota-atual.json");
+
+    private string? GetSharedAvailabilityGapPath() =>
+        !_useSharedStorage || _historyStorageService.SharedRoot is null
+            ? null
+            : Path.Combine(
+                _historyStorageService.SharedRoot,
+                "Controle",
+                "AuditoriaFrota",
+                "extrato-indisponivel.json");
+
+    private ExtractAvailabilityGap? LoadAvailabilityGap()
+    {
+        var gaps = new List<ExtractAvailabilityGap>();
+        TryLoadAvailabilityGap(GetSharedAvailabilityGapPath(), gaps);
+        TryLoadAvailabilityGap(_localAvailabilityGapPath, gaps);
+        if (gaps.Count == 0) return null;
+        return new ExtractAvailabilityGap(
+            gaps.Min(gap => gap.StartedAt),
+            gaps.Max(gap => gap.LastFailureAt),
+            gaps.OrderByDescending(gap => gap.LastFailureAt).First().Reason);
+    }
+
+    private static void TryLoadAvailabilityGap(string? path, ICollection<ExtractAvailabilityGap> gaps)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
+            var gap = JsonSerializer.Deserialize<ExtractAvailabilityGap>(File.ReadAllText(path), JsonOptions);
+            if (gap is not null) gaps.Add(gap);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Um marcador inválido não impede a leitura do extrato nem altera a fotografia anterior.
+        }
+    }
+
+    private static string? BuildComparisonCoverageWarning(
+        ExtractAvailabilityGap? gap,
+        StoredFleetSnapshot? previousSnapshot,
+        DateTime currentCapturedAt)
+    {
+        if (gap is null) return null;
+        var culture = System.Globalization.CultureInfo.GetCultureInfo("pt-BR");
+        var period = $"{gap.StartedAt.ToString("g", culture)} até {currentCapturedAt.ToString("g", culture)}";
+        if (previousSnapshot is null)
+        {
+            return "ATENÇÃO: a ANTT ficou sem emitir o extrato no período de " + period +
+                   ". Esta é a primeira fotografia disponível depois da indisponibilidade; confira os dados com atenção.";
+        }
+        return "ATENÇÃO: a ANTT ficou sem emitir o extrato no período de " + period +
+               ". O comparativo usa como base o último extrato disponível de " +
+               previousSnapshot.CapturedAt.ToString("g", culture) +
+               " e pode reunir alterações de todo esse intervalo. Analise as diferenças com atenção.";
+    }
 
     private static void TryLoadSnapshot(string path, ICollection<StoredFleetSnapshot> snapshots)
     {
@@ -296,6 +388,36 @@ internal sealed class FleetExtractAuditService
         }
     }
 
+    private static void WriteAvailabilityGapAtomically(string path, ExtractAvailabilityGap gap)
+    {
+        var directory = Path.GetDirectoryName(path) ??
+            throw new InvalidOperationException("A pasta de auditoria da frota não foi encontrada.");
+        Directory.CreateDirectory(directory);
+        var temporaryPath = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(temporaryPath, JsonSerializer.Serialize(gap, JsonOptions));
+            File.Move(temporaryPath, path, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(temporaryPath); }
+            catch { }
+        }
+    }
+
+    private static void TryDeleteAvailabilityGap(string? path)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(path)) File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // O próximo extrato tentará limpar novamente o marcador compartilhado.
+        }
+    }
+
     private static string GetVehicleKey(RntrcFleetVehicle vehicle) =>
         GetVehicleKey(vehicle.Plate, vehicle.Renavam);
 
@@ -306,9 +428,14 @@ internal sealed class FleetExtractAuditService
         new string((value ?? string.Empty).Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
 }
 
-internal sealed record StoredFleetSnapshot(
+public sealed record StoredFleetSnapshot(
     DateTime CapturedAt,
     List<RntrcFleetVehicle> Vehicles);
+
+internal sealed record ExtractAvailabilityGap(
+    DateTime StartedAt,
+    DateTime LastFailureAt,
+    string Reason);
 
 internal sealed record FleetAuditPreparation(
     RntrcFleetAuditResult Result,

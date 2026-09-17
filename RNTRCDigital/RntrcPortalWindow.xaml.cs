@@ -1,6 +1,4 @@
 using System.IO;
-using System.Net;
-using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
@@ -24,12 +22,15 @@ public partial class RntrcPortalWindow : Window
     private const int TransferVerificationPollAttempts = 240;
     private const int VehicleCommitPollAttempts = 240;
     private const int VehicleCommitStablePolls = 4;
-    private const string MissingPdfEmailWarning =
-        "Não foi possível enviar o PDF. Tente enviá-lo através do botão ‘Baixar e Enviar Extrato Atual’.";
+    private const string MissingFleetExtractEmailWarning =
+        "A ANTT não disponibilizou um extrato válido para este envio. Este e-mail contém o resumo textual das alterações realizadas. " +
+        "Quando um novo extrato ficar disponível, o sistema fará o comparativo com o último extrato existente e destacará que as diferenças podem abranger todo o período sem emissão.";
     private static readonly TimeSpan StandardActionRetryInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan EmptyOrderCancellationDelay = TimeSpan.FromSeconds(15);
     private readonly IReadOnlyList<RntrcVehicleOperation> _vehicles;
     private readonly CooperadoRequest? _cooperadoRequest;
+    private readonly IReadOnlyList<CooperadoRequest> _cooperadoRequests;
+    private CooperadoRequest? _activeCooperadoRequest;
     private readonly bool _allowCooperadoOperation;
     private readonly RntrcPortalWindow? _cooperadoAuthorization;
     private readonly bool _cooperadoCatalogMode;
@@ -62,6 +63,8 @@ public partial class RntrcPortalWindow : Window
     private readonly SemaphoreSlim _automationGate = new(1, 1);
     private readonly SemaphoreSlim _failureCaptureGate = new(1, 1);
     private readonly SemaphoreSlim _browserInitializationGate = new(1, 1);
+    private readonly SemaphoreSlim _extractResponseGate = new(1, 1);
+    private CancellationTokenSource? _extractViewerTimeoutCts;
     private int _currentIndex;
     private bool _browserReady;
     private bool _browserEventsAttached;
@@ -108,6 +111,8 @@ public partial class RntrcPortalWindow : Window
     private bool _authenticationFailureClosing;
     private bool _cooperadoWorkflowStarted;
     private string? _emailOperationSummary;
+    private Uri? _cooperadoReportViewerUri;
+    private string[] _emailAdditionalAttachmentPaths = [];
 
     public bool ExtractDownloaded { get; private set; }
     public bool EmailSent { get; private set; }
@@ -139,6 +144,7 @@ public partial class RntrcPortalWindow : Window
     public RntrcPortalWindow(
         IReadOnlyList<RntrcVehicleOperation>? vehicles = null,
         CooperadoRequest? cooperadoRequest = null,
+        IReadOnlyList<CooperadoRequest>? cooperadoRequests = null,
         bool allowCooperadoOperation = false,
         bool cooperadoCatalogMode = false,
         bool mappingMode = false,
@@ -158,6 +164,8 @@ public partial class RntrcPortalWindow : Window
         _cooperadoCatalogStorageService = new CooperadoCatalogStorageService(_historyStorageService);
         _vehicles = vehicles ?? [];
         _cooperadoRequest = cooperadoRequest;
+        _cooperadoRequests = cooperadoRequests ?? (cooperadoRequest is null ? [] : [cooperadoRequest]);
+        _activeCooperadoRequest = _cooperadoRequests.FirstOrDefault();
         _cooperadoAuthorization = authorizedCooperadoSession;
         _allowCooperadoOperation = allowCooperadoOperation && authorizedCooperadoSession?.CanManageCooperados == true;
         _cooperadoCatalogMode = cooperadoCatalogMode;
@@ -182,7 +190,7 @@ public partial class RntrcPortalWindow : Window
         }
         MappingButton.Visibility = mappingMode ? Visibility.Visible : Visibility.Collapsed;
         HeaderSessionText.Text = mappingMode || cancelOpenOrderMode || extractOnlyMode || cooperadoCatalogMode ||
-            _cooperadoRequest is not null || _vehicles.Count > 0
+            _cooperadoRequests.Count > 0 || _vehicles.Count > 0
             ? "SESSÃO GOV.BR REUTILIZADA"
             : "LOGIN PESSOAL PELO GOV.BR";
         if (mappingMode)
@@ -234,19 +242,20 @@ public partial class RntrcPortalWindow : Window
             PrivacyText.Text =
                 "A ANTT exige um pedido temporário para exibir esta lista. Após sua confirmação, o aplicativo percorrerá todas as páginas, cancelará o pedido vazio e atualizará a base compartilhada.";
         }
-        else if (_cooperadoRequest is not null)
+        else if (_cooperadoRequests.Count > 0)
         {
-            Title = "Coopertral | " + _cooperadoRequest.OperationLabel;
-            HeaderTitleText.Text = _cooperadoRequest.OperationLabel;
-            SidebarTitleText.Text = "Alteração de cooperado";
-            BatchSummaryText.Text =
-                $"{_cooperadoRequest.ExpectedName} • {_cooperadoRequest.Document}";
+            Title = "Coopertral | Alteração de cooperados";
+            HeaderTitleText.Text = _cooperadoRequests.Count == 1
+                ? _cooperadoRequests[0].OperationLabel
+                : $"Alteração de {_cooperadoRequests.Count} cooperados";
+            SidebarTitleText.Text = "Lote de cooperados";
+            BatchSummaryText.Text = $"{_cooperadoRequests.Count} item(ns) no mesmo pedido";
             VehicleCard.Visibility = Visibility.Collapsed;
             PrepareButton.Visibility = Visibility.Collapsed;
             NextButton.Visibility = Visibility.Collapsed;
             FinalizeButton.Visibility = Visibility.Collapsed;
             PrivacyText.Text =
-                "A operação será feita na área Alteração de Dados. A exclusão percorre a lista página por página e qualquer alteração exige confirmação explícita.";
+                "A confirmação dada na tela principal vale para todo o lote. O aplicativo processará cada cooperado no mesmo pedido e finalizará somente depois de tratar todos os itens.";
         }
         else if (keepAliveAfterLogin)
         {
@@ -302,6 +311,9 @@ public partial class RntrcPortalWindow : Window
             }
         }
         _trackedDownloads.Clear();
+        _extractViewerTimeoutCts?.Cancel();
+        _extractViewerTimeoutCts?.Dispose();
+        _extractViewerTimeoutCts = null;
 
         try
         {
@@ -311,6 +323,8 @@ public partial class RntrcPortalWindow : Window
                 browser.WebMessageReceived -= CoreWebView2_WebMessageReceived;
                 browser.DownloadStarting -= CoreWebView2_DownloadStarting;
                 browser.NewWindowRequested -= CoreWebView2_NewWindowRequested;
+                browser.WebResourceRequested -= CoreWebView2_WebResourceRequested;
+                browser.WebResourceResponseReceived -= CoreWebView2_WebResourceResponseReceived;
                 browser.DOMContentLoaded -= CoreWebView2_DOMContentLoaded;
             }
         }
@@ -376,6 +390,9 @@ public partial class RntrcPortalWindow : Window
                 browser.WebMessageReceived += CoreWebView2_WebMessageReceived;
                 browser.DownloadStarting += CoreWebView2_DownloadStarting;
                 browser.NewWindowRequested += CoreWebView2_NewWindowRequested;
+                browser.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                browser.WebResourceRequested += CoreWebView2_WebResourceRequested;
+                browser.WebResourceResponseReceived += CoreWebView2_WebResourceResponseReceived;
                 browser.DOMContentLoaded += CoreWebView2_DOMContentLoaded;
                 PortalWebView.NavigationCompleted += PortalWebView_NavigationCompleted;
                 _browserEventsAttached = true;
@@ -409,9 +426,20 @@ public partial class RntrcPortalWindow : Window
 
         var host = PortalWebView.Source?.Host ?? string.Empty;
         var isRntrcPortal = host.Contains("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase);
+        var isExtractViewer = isRntrcPortal && _finalizationOpened &&
+            PortalWebView.Source?.AbsolutePath.Equals("/PdfViewer", StringComparison.OrdinalIgnoreCase) == true;
+        if (isExtractViewer)
+        {
+            // O /PdfViewer não contém o menu normal do RNTRC. Não tente revalidar
+            // a sessão por elementos visuais nesta página; a resposta do PDF será
+            // capturada pelo WebResourceResponseReceived.
+            ReportStatus("Visualizador autenticado carregado. Aguardando o PDF da ANTT.");
+            return;
+        }
+
         var requiresPreAuthenticatedSession =
             _mappingMode || _cancelOpenOrderMode || _extractOnlyMode || _cooperadoCatalogMode ||
-            _cooperadoRequest is not null || _vehicles.Count > 0;
+            _cooperadoRequests.Count > 0 || _vehicles.Count > 0;
         if (requiresPreAuthenticatedSession && !isRntrcPortal && IsGovAuthenticationHost(host))
         {
             await Task.Delay(2500);
@@ -475,8 +503,8 @@ public partial class RntrcPortalWindow : Window
                  ? "Sessão gov.br reutilizada. Abrindo automaticamente a emissão de documentos da Coopertral."
                  : _cooperadoCatalogMode && isRntrcPortal
                  ? "Sessão gov.br reutilizada. Preparando a leitura completa dos cooperados."
-                 : _cooperadoRequest is not null && isRntrcPortal
-                 ? $"Sessão gov.br reutilizada. Preparando {_cooperadoRequest.OperationLabel.ToLowerInvariant()}."
+                 : _cooperadoRequests.Count > 0 && isRntrcPortal
+                 ? $"Sessão gov.br reutilizada. Preparando lote com {_cooperadoRequests.Count} cooperado(s)."
                  : isRntrcPortal
                 ? _vehicles.Count == 0
                     ? "Portal aberto. Entre com sua conta pessoal do gov.br."
@@ -496,7 +524,7 @@ public partial class RntrcPortalWindow : Window
         {
             await TryRunCooperadoCatalogAsync();
         }
-        else if (!_mappingMode && _cooperadoRequest is not null && isRntrcPortal && AuthenticatedSessionDetected)
+        else if (!_mappingMode && _cooperadoRequests.Count > 0 && isRntrcPortal && AuthenticatedSessionDetected)
         {
             await TryRunCooperadoWorkflowAsync();
         }
@@ -2698,24 +2726,11 @@ public partial class RntrcPortalWindow : Window
                 else if (result == "extract_ready")
                 {
                     _finalizationOpened = true;
+
                     ReportStatus(
-                        "Cadastro da Coopertral carregado. Baixando o extrato atualizado.",
+                        "Cadastro da Coopertral carregado. Solicitando o extrato à ANTT.",
                         OperationStatus.Success);
 
-                    // O portal abre exatamente este recurso autenticado ao clicar em Emitir Extrato.
-                    // Usá-lo diretamente evita bloqueios intermitentes da janela pop-up do WebView2.
-                    _extractDownloadRequested = true;
-                    if (await DownloadExtractFromViewerAsync(
-                            CreateCurrentExtractUri(),
-                            pauseAutomationOnFailure: false))
-                    {
-                        return;
-                    }
-
-                    _extractDownloadRequested = false;
-                    ReportStatus(
-                        "O acesso direto demorou a responder. Tentando novamente pelo botão Emitir Extrato.",
-                        OperationStatus.Information);
                     await TryRequestExtractDownloadAsync();
                     return;
                 }
@@ -4401,14 +4416,8 @@ public partial class RntrcPortalWindow : Window
 
             if (PortalWebView.Source is { } currentUri && TryGetDirectExtractUri(currentUri, out _))
             {
-                _extractDownloadRequested = true;
-                ReportStatus("Visualizador do extrato reconhecido. Baixando o PDF autenticado da ANTT.");
-                if (await DownloadExtractFromViewerAsync(currentUri))
-                {
-                    return;
-                }
-
-                _extractDownloadRequested = false;
+                ReportStatus("Visualizador do extrato reconhecido. Aguardando o PDF pela sessão autenticada da ANTT.");
+                OpenExtractInAuthenticatedBrowser(currentUri);
                 return;
             }
 
@@ -4463,11 +4472,38 @@ public partial class RntrcPortalWindow : Window
                         item.text.includes('BAIXAR') || item.text.includes('DOWNLOAD') ||
                         item.text.includes('EMITIR') || item.text.includes('GERAR')) || candidates[0];
                       if (!download) return 'waiting';
-                      const href = download.element.href || download.element.getAttribute('href');
-                      if (href) return 'href:' + new URL(href, document.baseURI).href;
-                      if (!{{(allowExtractClick ? "true" : "false")}}) return 'extract_visible';
-                      download.element.click();
-                      return 'clicked';
+                      const rawHref = download.element.getAttribute('href');
+
+                    if (rawHref) {
+                        try {
+                            const resolved = new URL(rawHref, document.baseURI);
+
+                            const path = resolved.pathname.toUpperCase();
+
+                            if (
+                                path === '/TRANSPORTADOR/EXTRATOTRANSPORTADOR' ||
+                                path === '/PDFVIEWER'
+                            ) {
+                                return 'href:' + resolved.href;
+                            }
+                        } catch {
+                            // href não utilizável: segue para o clique normal
+                        }
+                    }
+
+                    if (!{{(allowExtractClick ? "true" : "false")}})
+                        return 'extract_visible';
+
+                    download.element.scrollIntoView({
+                        behavior: 'instant',
+                        block: 'center',
+                        inline: 'center'
+                    });
+
+                    download.element.focus();
+                    download.element.click();
+
+                    return 'clicked';
                     })()
                     """);
             }
@@ -4491,30 +4527,8 @@ public partial class RntrcPortalWindow : Window
                 Uri.TryCreate(result[5..], UriKind.Absolute, out var viewerUri) &&
                 TryGetDirectExtractUri(viewerUri, out _))
             {
-                _extractDownloadRequested = true;
-                ReportStatus("Emitir Extrato localizado. Baixando o PDF autenticado da ANTT.");
-                if (await DownloadExtractFromViewerAsync(viewerUri))
-                {
-                    return;
-                }
-
-                _extractDownloadRequested = false;
-                if (_hideAutomationWindow)
-                {
-                    _automationPaused = true;
-                    ReportStatus(
-                        "A ANTT abriu o visualizador, mas o download automático do PDF falhou após as tentativas previstas.",
-                        OperationStatus.Error,
-                        addToHistory: true);
-                }
-                else
-                {
-                    ReportStatus(
-                        "A ANTT abriu o visualizador, mas o download automático do PDF falhou. A tela oficial será aberta para permitir a tentativa manual.",
-                        OperationStatus.Error,
-                        addToHistory: true);
-                    PortalWebView.CoreWebView2?.Navigate(viewerUri.AbsoluteUri);
-                }
+                ReportStatus("Emitir Extrato localizado. Abrindo o visualizador na própria sessão autenticada da ANTT.");
+                OpenExtractInAuthenticatedBrowser(viewerUri);
                 return;
             }
 
@@ -4576,7 +4590,7 @@ public partial class RntrcPortalWindow : Window
         }
     }
 
-    private async void CoreWebView2_NewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+    private void CoreWebView2_NewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
     {
         if (_mappingMode)
         {
@@ -4590,6 +4604,16 @@ public partial class RntrcPortalWindow : Window
             return;
         }
 
+        if (_cooperadoRequests.Count > 0 &&
+            Uri.TryCreate(e.Uri, UriKind.Absolute, out var cooperadoViewerUri) &&
+            cooperadoViewerUri.Host.Equals("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase) &&
+            cooperadoViewerUri.AbsolutePath.Equals("/PdfViewer", StringComparison.OrdinalIgnoreCase))
+        {
+            e.Handled = true;
+            _cooperadoReportViewerUri = cooperadoViewerUri;
+            return;
+        }
+
         if (!_finalizationOpened || _emailSentForBatch || _emailDispatchInProgress ||
             (!_extractOnlyMode && !_sendErrorReportAfterEmptyCancellation && _completedVehicles.Count == 0) ||
             !Uri.TryCreate(e.Uri, UriKind.Absolute, out var viewerUri) ||
@@ -4598,149 +4622,183 @@ public partial class RntrcPortalWindow : Window
             return;
         }
 
-        var deferral = e.GetDeferral();
+        // Não transforme o popup da ANTT em HttpClient e não fabrique um novo link.
+        // O visualizador precisa carregar dentro do WebView2 para manter exatamente
+        // o contexto de autorização da conta gov.br (inclusive contas delegadas).
+        e.Handled = true;
+        ReportStatus("Visualizador do extrato reconhecido. Abrindo pela sessão autenticada da ANTT.");
+        OpenExtractInAuthenticatedBrowser(viewerUri);
+    }
+
+    private void OpenExtractInAuthenticatedBrowser(Uri viewerUri)
+    {
+        var browser = PortalWebView.CoreWebView2;
+        if (browser is null)
+        {
+            return;
+        }
+
+        _extractViewerTimeoutCts?.Cancel();
+        _extractViewerTimeoutCts?.Dispose();
+        _extractViewerTimeoutCts = new CancellationTokenSource();
+
+        _extractDownloadRequested = true;
+        browser.Navigate(viewerUri.AbsoluteUri);
+        _ = WatchAuthenticatedExtractTimeoutAsync(_extractViewerTimeoutCts.Token);
+    }
+
+    private async Task WatchAuthenticatedExtractTimeoutAsync(CancellationToken cancellationToken)
+    {
         try
         {
-            e.Handled = true;
-            _extractDownloadRequested = true;
-            ReportStatus("Visualizador do extrato reconhecido. Baixando o PDF da ANTT.");
-            if (!await DownloadExtractFromViewerAsync(viewerUri))
-            {
-                _extractDownloadRequested = false;
-                e.Handled = _hideAutomationWindow;
-                _automationPaused = true;
-                ReportStatus(
-                    "Não foi possível baixar automaticamente o extrato. Mantive a nova tela da ANTT disponível para tentativa manual.",
-                    OperationStatus.Error,
-                    addToHistory: true);
-            }
+            await Task.Delay(TimeSpan.FromSeconds(45), cancellationToken);
         }
-        finally
+        catch (OperationCanceledException)
         {
-            deferral.Complete();
+            return;
+        }
+
+        if (_emailSentForBatch || _emailDispatchInProgress || _directExtractDownloadInProgress)
+        {
+            return;
+        }
+
+        _extractDownloadRequested = false;
+        _browserDownloadRetryCount++;
+
+        if (_browserDownloadRetryCount < StandardActionAttempts)
+        {
+            ReportStatus(
+                $"A ANTT não entregou o PDF pelo visualizador. Nova tentativa {_browserDownloadRetryCount + 1} de {StandardActionAttempts}.",
+                OperationStatus.Information);
+            await TryRequestExtractDownloadAsync();
+            return;
+        }
+
+        var failureMessage =
+            $"A ANTT não entregou o PDF pelo visualizador após {StandardActionAttempts} tentativas.";
+        if (!await SendEmailWithoutPdfAsync(failureMessage))
+        {
+            _automationPaused = true;
+            ReportStatus(failureMessage, OperationStatus.Error, addToHistory: true);
         }
     }
 
-    private async Task<bool> DownloadExtractFromViewerAsync(
-        Uri viewerUri,
-        bool pauseAutomationOnFailure = true)
+    private void CoreWebView2_WebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
     {
-        if (_directExtractDownloadInProgress || PortalWebView.CoreWebView2 is null ||
-            !TryGetDirectExtractUri(viewerUri, out var directExtractUri))
+        if (!_finalizationOpened ||
+            !Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out var requestUri) ||
+            !requestUri.AbsolutePath.Equals(
+                "/Transportador/ExtratoTransportador",
+                StringComparison.OrdinalIgnoreCase) ||
+            !TryGetDirectExtractUri(requestUri, out _))
         {
-            return false;
+            return;
         }
 
-        _directExtractDownloadInProgress = true;
         try
         {
-            Exception? lastFailure = null;
-            const int downloadAttempts = 4;
-            for (var attempt = 1; attempt <= downloadAttempts; attempt++)
+            // O visualizador do Chromium pode pedir o PDF em blocos (Range).
+            // Para salvar o arquivo original precisamos que a ANTT devolva o PDF inteiro.
+            e.Request.Headers.RemoveHeader("Range");
+            e.Request.Headers.SetHeader(
+                "Accept",
+                "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8");
+        }
+        catch
+        {
+            // Se o WebView2 não permitir alterar algum cabeçalho, a requisição
+            // continua normalmente; a resposta ainda será validada abaixo.
+        }
+    }
+
+    private async void CoreWebView2_WebResourceResponseReceived(
+        object? sender,
+        CoreWebView2WebResourceResponseReceivedEventArgs e)
+    {
+        if (!_finalizationOpened || _emailSentForBatch || _emailDispatchInProgress ||
+            !Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out var requestUri) ||
+            !requestUri.AbsolutePath.Equals(
+                "/Transportador/ExtratoTransportador",
+                StringComparison.OrdinalIgnoreCase) ||
+            !TryGetDirectExtractUri(requestUri, out _))
+        {
+            return;
+        }
+
+        if (!await _extractResponseGate.WaitAsync(0))
+        {
+            return;
+        }
+
+        try
+        {
+            _directExtractDownloadInProgress = true;
+            _extractViewerTimeoutCts?.Cancel();
+
+            if (e.Response.StatusCode != 200)
             {
-                try
-                {
-                    var cookies = await PortalWebView.CoreWebView2.CookieManager.GetCookiesAsync(directExtractUri.AbsoluteUri);
-                    var cookieHeader = string.Join(
-                        "; ",
-                        cookies.Select(cookie => $"{cookie.Name}={cookie.Value}"));
-                    if (string.IsNullOrWhiteSpace(cookieHeader))
-                    {
-                        throw new InvalidOperationException("A sessão autenticada da ANTT não forneceu os cookies necessários.");
-                    }
-
-                    using var handler = new HttpClientHandler
-                    {
-                        AllowAutoRedirect = true,
-                        AutomaticDecompression = DecompressionMethods.All,
-                        UseCookies = false
-                    };
-                    using var client = new HttpClient(handler)
-                    {
-                        Timeout = TimeSpan.FromSeconds(60)
-                    };
-                    using var request = new HttpRequestMessage(HttpMethod.Get, directExtractUri);
-                    request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-                    request.Headers.TryAddWithoutValidation("Accept", "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8");
-                    request.Headers.Referrer = PortalWebView.Source ?? viewerUri;
-
-                    var userAgent = await ExecuteStringScriptAsync("navigator.userAgent");
-                    if (!string.IsNullOrWhiteSpace(userAgent))
-                    {
-                        request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
-                    }
-
-                    using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
-                    response.EnsureSuccessStatusCode();
-                    var pdfBytes = await response.Content.ReadAsByteArrayAsync();
-                    if (pdfBytes.Length < 5 ||
-                        pdfBytes[0] != (byte)'%' || pdfBytes[1] != (byte)'P' || pdfBytes[2] != (byte)'D' ||
-                        pdfBytes[3] != (byte)'F' || pdfBytes[4] != (byte)'-')
-                    {
-                        throw new InvalidDataException("A resposta recebida não é um PDF válido.");
-                    }
-
-                    var downloadPath = CreateExtractDownloadPath();
-                    await File.WriteAllBytesAsync(downloadPath, pdfBytes);
-                    ReportStatus("Extrato da ANTT baixado. Preparando o envio automático pelo Outlook.");
-                    await SendOutlookEmailAsync(downloadPath);
-                    return true;
-                }
-                catch (Exception ex) when (attempt < downloadAttempts && IsTransientDownloadFailure(ex))
-                {
-                    lastFailure = ex;
-                    ReportStatus(
-                        $"O download foi interrompido ou demorou demais. Nova tentativa {attempt + 1} de {downloadAttempts}.",
-                        OperationStatus.Information);
-                    await Task.Delay(1500 * attempt);
-                }
-                catch (Exception ex)
-                {
-                    lastFailure = ex;
-                    break;
-                }
+                await HandleAuthenticatedExtractFailureAsync(
+                    $"A ANTT respondeu HTTP {e.Response.StatusCode} ao carregar o PDF.");
+                return;
             }
 
-            if (pauseAutomationOnFailure)
-            {
-                var failureMessage =
-                    "Falha ao baixar o extrato da ANTT: " +
-                    (lastFailure?.Message ?? "resposta não recebida");
-                if (await SendEmailWithoutPdfAsync(failureMessage))
-                {
-                    return true;
-                }
+            using var responseStream = await e.Response.GetContentAsync();
+            using var buffer = new MemoryStream();
+            await responseStream.CopyToAsync(buffer);
+            var pdfBytes = buffer.ToArray();
 
-                _automationPaused = true;
-                ReportStatus(failureMessage, OperationStatus.Error, addToHistory: true);
+            if (pdfBytes.Length < 5 ||
+                pdfBytes[0] != (byte)'%' ||
+                pdfBytes[1] != (byte)'P' ||
+                pdfBytes[2] != (byte)'D' ||
+                pdfBytes[3] != (byte)'F' ||
+                pdfBytes[4] != (byte)'-')
+            {
+                await HandleAuthenticatedExtractFailureAsync(
+                    "A ANTT respondeu ao visualizador, mas o conteúdo recebido não é um PDF completo.");
+                return;
             }
-            return false;
+
+            var downloadPath = CreateExtractDownloadPath();
+            await File.WriteAllBytesAsync(downloadPath, pdfBytes);
+
+            _browserDownloadRetryCount = 0;
+            ReportStatus("Extrato da ANTT recebido pela sessão autenticada. Preparando o envio automático pelo Outlook.");
+            await SendOutlookEmailAsync(downloadPath);
+        }
+        catch (Exception ex)
+        {
+            await HandleAuthenticatedExtractFailureAsync(
+                "Falha ao capturar o PDF dentro da sessão autenticada da ANTT: " + ex.Message);
         }
         finally
         {
             _directExtractDownloadInProgress = false;
+            _extractResponseGate.Release();
         }
     }
 
-    private static bool IsTransientDownloadFailure(Exception exception)
+    private async Task HandleAuthenticatedExtractFailureAsync(string message)
     {
-        if (exception is TaskCanceledException or TimeoutException)
+        _extractViewerTimeoutCts?.Cancel();
+        _extractDownloadRequested = false;
+        _browserDownloadRetryCount++;
+
+        if (_browserDownloadRetryCount < StandardActionAttempts)
         {
-            return true;
+            ReportStatus(
+                message + $" Nova tentativa {_browserDownloadRetryCount + 1} de {StandardActionAttempts}.",
+                OperationStatus.Information);
+            _ = RetryExtractAfterInterruptedDownloadAsync();
+            return;
         }
 
-        if (exception is not HttpRequestException requestException)
+        if (!await SendEmailWithoutPdfAsync(message))
         {
-            return false;
+            _automationPaused = true;
+            ReportStatus(message, OperationStatus.Error, addToHistory: true);
         }
-
-        return requestException.StatusCode is null or
-            HttpStatusCode.RequestTimeout or
-            HttpStatusCode.TooManyRequests or
-            HttpStatusCode.InternalServerError or
-            HttpStatusCode.BadGateway or
-            HttpStatusCode.ServiceUnavailable or
-            HttpStatusCode.GatewayTimeout;
     }
 
     private static bool TryGetDirectExtractUri(Uri candidateUri, out Uri directExtractUri)
@@ -4774,14 +4832,6 @@ public partial class RntrcPortalWindow : Window
 
         directExtractUri = resolvedUri;
         return true;
-    }
-
-    private static Uri CreateCurrentExtractUri()
-    {
-        var fileName = Uri.EscapeDataString($"Extrato_{CoopertralRntrcNumber}.pdf");
-        return new Uri(
-            $"https://rntrcdigital.antt.gov.br/Transportador/ExtratoTransportador" +
-            $"?cpfCnpj={CoopertralCnpjDigits}&filename={fileName}");
     }
 
     private static string? GetQueryParameter(string query, string parameterName)
@@ -4935,7 +4985,7 @@ public partial class RntrcPortalWindow : Window
         }
 
         var sanitizedReason = SafeError.Sanitize(failureReason).Trim();
-        var warning = MissingPdfEmailWarning +
+        var warning = GetMissingPdfEmailWarning() +
             (string.IsNullOrWhiteSpace(sanitizedReason) ? "" : " Motivo: " + sanitizedReason);
         await SendEmailAsync(downloadPath: null, attachmentWarning: warning);
         return true;
@@ -4950,7 +5000,7 @@ public partial class RntrcPortalWindow : Window
             !File.Exists(downloadPath);
         if (sendWithoutAttachment && string.IsNullOrWhiteSpace(attachmentWarning))
         {
-            attachmentWarning = MissingPdfEmailWarning;
+            attachmentWarning = GetMissingPdfEmailWarning();
         }
 
         ExtractDownloaded = !sendWithoutAttachment;
@@ -4959,13 +5009,20 @@ public partial class RntrcPortalWindow : Window
         PendingEmail = new EmailDeliveryRequest
         {
             AttachmentPath = sendWithoutAttachment ? "" : downloadPath!,
+            AdditionalAttachmentPaths = _emailAdditionalAttachmentPaths,
             SendWithoutAttachment = sendWithoutAttachment,
             AttachmentWarning = attachmentWarning ?? "",
             Recipients = _emailDestinationService.GetConfiguredAddresses().ToArray(),
             VehicleResults = results.ToArray(),
             GovUserName = _requestingGovUserName,
-            AnttSummary = _cooperadoRequest is not null
-                ? _cooperadoRequest.OperationLabel + " concluída na ANTT; extrato atual solicitado."
+            SubjectOverride = _cooperadoRequests.Count == 0 ? "" : _cooperadoRequests.Count == 1
+                ? $"{_cooperadoRequests[0].OperationLabel.ToUpperInvariant()} NA ANTT - " +
+                  $"{CooperadoHistoryRow.FormatDocument(_cooperadoRequests[0].Document)}"
+                : $"ALTERAÇÕES DE COOPERADOS NA ANTT - {_cooperadoRequests.Count} ITENS",
+            AnttSummary = !string.IsNullOrWhiteSpace(_emailOperationSummary)
+                ? _emailOperationSummary
+                : _cooperadoRequests.Count > 0
+                ? $"Lote com {_cooperadoRequests.Count} alteração(ões) de cooperado concluído na ANTT."
                 : _extractOnlyMode ? "Somente emissão de extrato; nenhuma alteração de frota foi solicitada."
                 : _finalizationTriggered
                     ? $"Pedido concluído na ANTT: {results.Count(r => r.Succeeded)} placa(s) confirmada(s) e {results.Count(r => !r.Succeeded)} recusada(s)."
@@ -4978,6 +5035,21 @@ public partial class RntrcPortalWindow : Window
             FleetAuditPreparation? preparation = null;
             if (sendWithoutAttachment)
             {
+                if (_cooperadoRequests.Count == 0)
+                {
+                    try
+                    {
+                        var gapStatus = await _fleetExtractAuditService.MarkExtractUnavailableAsync(
+                            PendingEmail.AttachmentWarning);
+                        PendingEmail.AttachmentWarning += " " + gapStatus;
+                    }
+                    catch (Exception markerError)
+                    {
+                        PendingEmail.AttachmentWarning +=
+                            " Não foi possível registrar o período sem extrato neste computador: " +
+                            SafeError.Message(markerError);
+                    }
+                }
                 ReportStatus("O PDF não foi obtido. Enviando por e-mail os resultados das placas com o aviso para emissão manual.");
             }
             else
@@ -4985,6 +5057,7 @@ public partial class RntrcPortalWindow : Window
                 ReportStatus("Extrato baixado. Conferindo a frota e preparando o envio.");
                 preparation = await _fleetExtractAuditService.PrepareAsync(downloadPath!, results);
                 PendingEmail.FleetAudit = preparation.Result;
+                PendingEmail.FleetSnapshot = preparation.Snapshot;
             }
 
             var deliveryService = new EmailDeliveryService();
@@ -4996,7 +5069,7 @@ public partial class RntrcPortalWindow : Window
                 PendingEmail.SendWithoutAttachment = true;
                 PendingEmail.AttachmentPath = "";
                 PendingEmail.AttachmentSha256 = "";
-                PendingEmail.AttachmentWarning = MissingPdfEmailWarning + " Motivo: " + SafeError.Sanitize(result.Message);
+                PendingEmail.AttachmentWarning = GetMissingPdfEmailWarning() + " Motivo: " + SafeError.Sanitize(result.Message);
                 PendingEmail.LastError = "";
                 PendingEmail.FailureKind = OutlookFailureKind.None;
                 new EmailDeliveryStore().Save(PendingEmail);
@@ -5023,7 +5096,10 @@ public partial class RntrcPortalWindow : Window
                         sendWithoutAttachment ? null : downloadPath,
                         preparation?.Result,
                         sendWithoutAttachment,
-                        PendingEmail.AttachmentWarning));
+                        PendingEmail.AttachmentWarning,
+                        PendingEmail.AnttSummary,
+                        PendingEmail.AdditionalAttachmentPaths,
+                        PendingEmail.Subject));
                     message += " " + SafeError.Sanitize(gmail.Message);
                     if (gmail.Sent)
                     {
@@ -5046,7 +5122,11 @@ public partial class RntrcPortalWindow : Window
                 {
                     message += " " + await SaveUnexpectedFleetRemovalHistoryAsync(preparation.Result);
                     if (preparation.Snapshot is not null)
+                    {
                         message += " " + await _fleetExtractAuditService.CommitAsync(preparation.Snapshot);
+                        PendingEmail.FleetSnapshotCommitted = true;
+                        new EmailDeliveryStore().Save(PendingEmail);
+                    }
                 }
                 if (ExtractAttachedToEmail && !string.IsNullOrWhiteSpace(downloadPath))
                 {
@@ -5099,6 +5179,11 @@ public partial class RntrcPortalWindow : Window
         finally { _emailDispatchInProgress = false; }
         Close();
     }
+
+    private string GetMissingPdfEmailWarning() =>
+        _cooperadoRequests.Count > 0
+            ? "A ANTT não disponibilizou o comprovante PDF das alterações. Este e-mail contém o resumo textual das inclusões e exclusões de cooperados confirmadas."
+            : MissingFleetExtractEmailWarning;
 
     private async Task<string> SaveUnexpectedFleetRemovalHistoryAsync(RntrcFleetAuditResult audit)
     {

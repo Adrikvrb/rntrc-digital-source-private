@@ -1,7 +1,10 @@
 using System.IO;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using RNTRCDigital.Models;
 
@@ -9,30 +12,75 @@ namespace RNTRCDigital.Services;
 
 public enum OutlookFailureKind { None, NotInstalled, NoProfile, InvalidRecipient, MissingPdf, InvalidPdf, Temporary, Uncertain, Permanent }
 public enum MailDeliveryState { Missing, Draft, Queued, Sent }
-public sealed record MailDeliveryObservation(MailDeliveryState State, string? EntryId = null);
+public sealed record MailDeliveryObservation(
+    MailDeliveryState State,
+    string? EntryId = null,
+    string? StoreId = null,
+    bool IsOutbox = false);
 public interface IOutlookDeliverySession : IDisposable
 {
     MailDeliveryObservation Inspect(EmailDeliveryRequest request);
     void Submit(EmailDeliveryRequest request, MailDeliveryObservation observation, Action beforeSend);
+    void PreserveAsDraft(EmailDeliveryRequest request, MailDeliveryObservation observation) { }
+    void RequestSynchronization() { }
 }
-public sealed class EmailDeliveryRequest
+public sealed class EmailDeliveryRequest : INotifyPropertyChanged
 {
+    private bool _isRetrying;
+
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public DateTime CreatedAt { get; set; } = DateTime.Now;
     public string AttachmentPath { get; set; } = "";
     public string AttachmentSha256 { get; set; } = "";
+    public string[] AdditionalAttachmentPaths { get; set; } = [];
     public bool SendWithoutAttachment { get; set; }
     public string AttachmentWarning { get; set; } = "";
     public string[] Recipients { get; set; } = [];
     public RntrcVehicleEmailResult[] VehicleResults { get; set; } = [];
     public RntrcFleetAuditResult? FleetAudit { get; set; }
+    public StoredFleetSnapshot? FleetSnapshot { get; set; }
+    public bool FleetSnapshotCommitted { get; set; }
     public string GovUserName { get; set; } = "";
     public string AnttSummary { get; set; } = "";
+    public string SubjectOverride { get; set; } = "";
     public string LastError { get; set; } = "";
     public bool SubmissionStarted { get; set; }
+    public bool RecoveryDraftPrepared { get; set; }
     public bool Confirmed { get; set; }
     public OutlookFailureKind FailureKind { get; set; }
-    public string Subject => OutlookEmailService.BuildSubject(VehicleResults) + " [RNTRC-" + Id + "]";
+    [JsonIgnore]
+    public bool IsRetrying
+    {
+        get => _isRetrying;
+        set
+        {
+            if (_isRetrying == value) return;
+            _isRetrying = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(RetryButtonText));
+        }
+    }
+    [JsonIgnore]
+    public string RetryButtonText => IsRetrying
+        ? "Verificando e enviando..."
+        : "Verificar e tentar enviar novamente";
+    public string PendingDescription => RecoveryDraftPrepared
+        ? "O e-mail foi preservado em Rascunhos. Na próxima tentativa, o texto e os anexos serão reconstruídos antes do envio."
+        : SendWithoutAttachment
+            ? "O e-mail textual com as alterações permanece pendente. Ele informa que o extrato da ANTT não ficou disponível."
+            : SubmissionStarted
+                ? "O Outlook está processando este e-mail. O sistema continuará verificando a Caixa de Saída e os Itens Enviados."
+                : "O envio do e-mail permanece pendente.";
+    public string AttachmentDescription => string.IsNullOrWhiteSpace(AttachmentPath)
+        ? ""
+        : "PDF preservado: " + AttachmentPath;
+    public string Subject => (string.IsNullOrWhiteSpace(SubjectOverride)
+        ? OutlookEmailService.BuildSubject(VehicleResults)
+        : SubjectOverride.Trim()) + " [RNTRC-" + Id + "]";
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }
 
 public sealed class EmailDeliveryStore
@@ -105,7 +153,9 @@ public sealed class EmailDeliveryService
         _delay = delay ?? Thread.Sleep;
     }
 
-    public async Task<OutlookSendResult> SendAsync(EmailDeliveryRequest request)
+    public async Task<OutlookSendResult> SendAsync(
+        EmailDeliveryRequest request,
+        bool allowExplicitResubmission = false)
     {
         await SendGate.WaitAsync();
         try
@@ -113,7 +163,7 @@ public sealed class EmailDeliveryService
             var completion = new TaskCompletionSource<OutlookSendResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             var thread = new Thread(() =>
             {
-                try { completion.SetResult(Send(request)); }
+                try { completion.SetResult(Send(request, allowExplicitResubmission)); }
                 catch (Exception ex) { completion.SetException(ex); }
             }) { IsBackground = true, Name = "RNTRC Outlook" };
             thread.SetApartmentState(ApartmentState.STA);
@@ -123,8 +173,68 @@ public sealed class EmailDeliveryService
         finally { SendGate.Release(); }
     }
 
+    public async Task<OutlookSendResult> ReconcileAsync(
+        EmailDeliveryRequest request,
+        bool requestSynchronization = false)
+    {
+        await SendGate.WaitAsync();
+        try
+        {
+            var completion = new TaskCompletionSource<OutlookSendResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new Thread(() =>
+            {
+                try { completion.SetResult(Reconcile(request, requestSynchronization)); }
+                catch (Exception ex) { completion.SetException(ex); }
+            }) { IsBackground = true, Name = "RNTRC Outlook reconciliation" };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            return await completion.Task;
+        }
+        finally { SendGate.Release(); }
+    }
+
+    public OutlookSendResult Reconcile(
+        EmailDeliveryRequest request,
+        bool requestSynchronization = false)
+    {
+        if (request.Confirmed)
+            return new(true, !request.SendWithoutAttachment, "Envio já confirmado.");
+        try
+        {
+            using var session = _openSession();
+            var observation = session.Inspect(request);
+            if (observation.State == MailDeliveryState.Sent) return Confirm(request);
+            if (observation.State == MailDeliveryState.Queued && requestSynchronization)
+            {
+                session.RequestSynchronization();
+                for (var check = 0; check < 8; check++)
+                {
+                    _delay(TimeSpan.FromSeconds(1));
+                    observation = session.Inspect(request);
+                    if (observation.State == MailDeliveryState.Sent) return Confirm(request);
+                }
+            }
+            var message = observation.State switch
+            {
+                MailDeliveryState.Queued =>
+                    "O e-mail continua na Caixa de Saída do Outlook. Nenhuma nova cópia foi criada.",
+                MailDeliveryState.Draft =>
+                    "O e-mail está salvo em Rascunhos e ainda não foi entregue ao Outlook para envio.",
+                _ => "O e-mail ainda não foi localizado em Itens Enviados."
+            };
+            return new(false, false, message, OutlookFailureKind.Uncertain,
+                observation.State == MailDeliveryState.Queued || request.SubmissionStarted);
+        }
+        catch (Exception ex)
+        {
+            return new(false, false, SafeError.Message(ex), Classify(ex), request.SubmissionStarted);
+        }
+    }
+
     // Usado também pelos testes com uma caixa postal simulada, sem Outlook ou ANTT.
-    public OutlookSendResult Send(EmailDeliveryRequest request)
+    public OutlookSendResult Send(
+        EmailDeliveryRequest request,
+        bool allowExplicitResubmission = false)
     {
         if (request.Confirmed)
             return new(true, !request.SendWithoutAttachment, "Envio já confirmado. Nenhum novo e-mail foi criado.");
@@ -155,17 +265,39 @@ public sealed class EmailDeliveryService
                 var observation = session.Inspect(request); // Consulta obrigatória antes de cada tentativa.
                 if (observation.State == MailDeliveryState.Sent) return Confirm(request);
                 if (observation.State == MailDeliveryState.Queued)
+                {
+                    if (allowExplicitResubmission)
+                    {
+                        session.RequestSynchronization();
+                        for (var check = 0; check < 8; check++)
+                        {
+                            _delay(TimeSpan.FromSeconds(1));
+                            observation = session.Inspect(request);
+                            if (observation.State == MailDeliveryState.Sent) return Confirm(request);
+                        }
+                    }
                     return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
-                        "O Outlook mantém este e-mail na Caixa de Saída. O envio ainda não foi confirmado em Itens Enviados; nenhuma cópia foi criada."));
-                if (request.SubmissionStarted)
+                        "O Outlook mantém este e-mail na Caixa de Saída. Nenhuma nova cópia foi criada; o sistema continuará verificando os Itens Enviados."));
+                }
+                if (request.SubmissionStarted && !allowExplicitResubmission)
                     return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
                         "Uma tentativa já foi entregue ao Outlook, mas não foi localizada em Itens Enviados. " +
                         "A aceitação é incerta; o reenvio foi bloqueado para evitar duplicidade. " + request.LastError));
+                if (request.SubmissionStarted)
+                {
+                    // O clique explícito em tentar novamente autoriza uma nova submissão somente
+                    // depois de a inspeção acima comprovar que o lote não está em Enviados nem na Caixa de Saída.
+                    request.SubmissionStarted = false;
+                    request.LastError = "";
+                    request.FailureKind = OutlookFailureKind.None;
+                    _store.Save(request);
+                }
 
                 submissionCallInProgress = true;
                 session.Submit(request, observation, () =>
                 {
                     request.SubmissionStarted = true;
+                    request.RecoveryDraftPrepared = false;
                     _store.Save(request); // Inclui falha/encerramento imediatamente após mail.Send().
                 });
                 submissionCallInProgress = false;
@@ -175,6 +307,8 @@ public sealed class EmailDeliveryService
                     observation = session.Inspect(request);
                     if (observation.State == MailDeliveryState.Sent) return Confirm(request);
                 }
+                if (observation.State == MailDeliveryState.Draft)
+                    return PreserveDraftForRetry(request, session, observation);
                 return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
                     "O Outlook recebeu o comando de envio, mas não confirmou este e-mail em Itens Enviados. " +
                     "O PDF está preservado. Use Tentar enviar o e-mail novamente para verificar a confirmação."));
@@ -197,7 +331,10 @@ public sealed class EmailDeliveryService
             try
             {
                 using var session = _openSession();
-                if (session.Inspect(request).State == MailDeliveryState.Sent) return Confirm(request);
+                var observation = session.Inspect(request);
+                if (observation.State == MailDeliveryState.Sent) return Confirm(request);
+                if (observation.State == MailDeliveryState.Draft)
+                    return PreserveDraftForRetry(request, session, observation);
             }
             catch (Exception checkError)
             {
@@ -212,6 +349,7 @@ public sealed class EmailDeliveryService
     private OutlookSendResult Confirm(EmailDeliveryRequest request)
     {
         request.Confirmed = true;
+        request.RecoveryDraftPrepared = false;
         request.LastError = "";
         request.FailureKind = OutlookFailureKind.None;
         _store.Save(request);
@@ -219,6 +357,30 @@ public sealed class EmailDeliveryService
             ? new(true, false,
                 "E-mail com os resultados confirmado em Itens Enviados do Outlook, sem o PDF do extrato. Lote " + request.Id + ".")
             : new(true, true, "Envio com PDF confirmado em Itens Enviados do Outlook. Lote " + request.Id + ".");
+    }
+    private OutlookSendResult PreserveDraftForRetry(
+        EmailDeliveryRequest request,
+        IOutlookDeliverySession session,
+        MailDeliveryObservation observation)
+    {
+        try
+        {
+            session.PreserveAsDraft(request, observation);
+            request.SubmissionStarted = false;
+            request.RecoveryDraftPrepared = true;
+            _store.Save(request);
+            return Fail(request, new OutlookDeliveryException(
+                OutlookFailureKind.Uncertain,
+                "O Outlook não concluiu o envio. A mesma mensagem foi preservada em Rascunhos; " +
+                "na próxima tentativa, o sistema reconstruirá o texto e os anexos antes de enviar."));
+        }
+        catch (Exception ex)
+        {
+            return Fail(request, new OutlookDeliveryException(
+                OutlookFailureKind.Uncertain,
+                "O Outlook não concluiu o envio e não foi possível devolver a mensagem para Rascunhos. " +
+                SafeError.Message(ex)));
+        }
     }
     private OutlookSendResult Fail(EmailDeliveryRequest request, Exception error)
     {

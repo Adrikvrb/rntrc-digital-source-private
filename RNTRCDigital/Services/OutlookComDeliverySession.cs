@@ -40,14 +40,18 @@ internal sealed class OutlookComDeliverySession : IOutlookDeliverySession
 
     public MailDeliveryObservation Inspect(EmailDeliveryRequest request)
     {
-        var sent = Find(_sent!, request, MailDeliveryState.Sent);
+        var sent = Find(_sent!, request, MailDeliveryState.Sent, isOutbox: false);
         if (sent is not null) return sent;
-        var queued = Find(_outbox!, request, MailDeliveryState.Queued);
+        var queued = Find(_outbox!, request, MailDeliveryState.Queued, isOutbox: true);
         if (queued is not null) return queued;
-        return Find(_drafts!, request, MailDeliveryState.Draft) ?? new(MailDeliveryState.Missing);
+        return Find(_drafts!, request, MailDeliveryState.Draft, isOutbox: false) ?? new(MailDeliveryState.Missing);
     }
 
-    private static MailDeliveryObservation? Find(object folder, EmailDeliveryRequest request, MailDeliveryState state)
+    private static MailDeliveryObservation? Find(
+        object folder,
+        EmailDeliveryRequest request,
+        MailDeliveryState state,
+        bool isOutbox)
     {
         object? items = null;
         object? matches = null;
@@ -84,9 +88,21 @@ internal sealed class OutlookComDeliverySession : IOutlookDeliverySession
                         if (!attached) throw new OutlookDeliveryException(OutlookFailureKind.Uncertain,
                             "O e-mail foi localizado em Itens Enviados, mas o anexo PDF não pôde ser confirmado.");
                     }
-                    var observed = state == MailDeliveryState.Draft && (bool)((dynamic)item).Submitted
-                        ? MailDeliveryState.Queued : state;
-                    return new(observed, (string)((dynamic)item).EntryID);
+                    var submitted = (bool)((dynamic)item).Submitted;
+                    var observed = state switch
+                    {
+                        // Um item pode estar fisicamente na Caixa de Saída sem que mail.Send()
+                        // tenha sido aceito. Enviar/Receber não processa esse item; o retry deve
+                        // reutilizá-lo e chamar Send novamente.
+                        MailDeliveryState.Queued when !submitted => MailDeliveryState.Draft,
+                        MailDeliveryState.Draft when submitted => MailDeliveryState.Queued,
+                        _ => state
+                    };
+                    return new(
+                        observed,
+                        (string)((dynamic)item).EntryID,
+                        (string)((dynamic)folder).StoreID,
+                        isOutbox);
                 }
                 finally { Release(attachments); Release(item); }
             }
@@ -98,13 +114,61 @@ internal sealed class OutlookComDeliverySession : IOutlookDeliverySession
     public void Submit(EmailDeliveryRequest request, MailDeliveryObservation observation, Action beforeSend)
     {
         object? item = null;
+        try
+        {
+            item = OpenObservedOrNew(observation);
+            if (observation.IsOutbox)
+            {
+                // Uma mensagem não submetida precisa sair da Caixa de Saída antes de ser
+                // reconstruída. O objeto retornado por Move representa o novo rascunho.
+                object? outboxItem = item;
+                item = null;
+                try { item = ((dynamic)outboxItem!).Move(_drafts!); }
+                finally { Release(outboxItem); }
+            }
+            PrepareMessage(item!, request);
+            beforeSend();
+            ((dynamic)item!).Send();
+        }
+        finally { Release(item); }
+    }
+
+    public void PreserveAsDraft(EmailDeliveryRequest request, MailDeliveryObservation observation)
+    {
+        object? item = null;
+        try
+        {
+            item = OpenObservedOrNew(observation);
+            if (observation.IsOutbox)
+            {
+                object? outboxItem = item;
+                item = null;
+                try { item = ((dynamic)outboxItem!).Move(_drafts!); }
+                finally { Release(outboxItem); }
+            }
+            PrepareMessage(item!, request);
+        }
+        finally { Release(item); }
+    }
+
+    private object OpenObservedOrNew(MailDeliveryObservation observation)
+    {
+        if (observation.State == MailDeliveryState.Draft &&
+            !string.IsNullOrWhiteSpace(observation.EntryId))
+        {
+            return string.IsNullOrWhiteSpace(observation.StoreId)
+                ? ((dynamic)_session!).GetItemFromID(observation.EntryId)
+                : ((dynamic)_session!).GetItemFromID(observation.EntryId, observation.StoreId);
+        }
+        return ((dynamic)_app!).CreateItem(0);
+    }
+
+    private void PrepareMessage(object item, EmailDeliveryRequest request)
+    {
         object? attachments = null;
         object? recipients = null;
         try
         {
-            item = observation.State == MailDeliveryState.Draft
-                ? ((dynamic)_session!).GetItemFromID(observation.EntryId, ((dynamic)_drafts!).StoreID)
-                : ((dynamic)_app!).CreateItem(0);
             dynamic mail = item;
             if ((bool)mail.Submitted) throw new OutlookDeliveryException(OutlookFailureKind.Uncertain,
                 "O Outlook já está processando este e-mail. Aguarde a confirmação em Itens Enviados.");
@@ -114,11 +178,12 @@ internal sealed class OutlookComDeliverySession : IOutlookDeliverySession
                 request.VehicleResults,
                 request.FleetAudit,
                 attachmentIncluded: !request.SendWithoutAttachment,
-                attachmentWarning: request.AttachmentWarning);
+                attachmentWarning: request.AttachmentWarning,
+                anttSummary: request.AnttSummary);
             mail.DeleteAfterSubmit = false;
             mail.SaveSentMessageFolder = _sent!;
             attachments = mail.Attachments;
-            // Rascunhos deste lote são reutilizados; o anexo deve corresponder ao PDF preservado.
+            // O rascunho é reconstruído a cada tentativa para não reutilizar anexo incompleto.
             while ((int)((dynamic)attachments).Count > 0) ((dynamic)attachments).Remove(1);
             if (!request.SendWithoutAttachment)
             {
@@ -126,14 +191,33 @@ internal sealed class OutlookComDeliverySession : IOutlookDeliverySession
                 try { added = ((dynamic)attachments).Add(request.AttachmentPath); }
                 finally { Release(added); }
             }
+            foreach (var additionalPath in request.AdditionalAttachmentPaths
+                         .Where(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path)))
+            {
+                object? added = null;
+                try { added = ((dynamic)attachments).Add(additionalPath); }
+                finally { Release(added); }
+            }
             recipients = mail.Recipients;
             if (!(bool)((dynamic)recipients).ResolveAll())
                 throw new OutlookDeliveryException(OutlookFailureKind.InvalidRecipient, "O Outlook não reconheceu um ou mais destinatários configurados.");
             mail.Save();
-            beforeSend();
-            mail.Send();
         }
-        finally { Release(recipients); Release(attachments); Release(item); }
+        finally { Release(recipients); Release(attachments); }
+    }
+
+    public void RequestSynchronization()
+    {
+        try
+        {
+            ((dynamic)_session!).SendAndReceive(false);
+        }
+        catch (COMException ex)
+        {
+            throw new OutlookDeliveryException(
+                OutlookFailureKind.Temporary,
+                "O Outlook não conseguiu iniciar Enviar/Receber agora. " + SafeError.Message(ex));
+        }
     }
 
     private static void Release(object? value)

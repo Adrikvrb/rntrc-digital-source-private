@@ -34,6 +34,7 @@ public partial class MainWindow : Window
     private readonly IReadOnlyList<string> _destinationEmails;
     private readonly DispatcherTimer _historyRefreshTimer;
     private readonly DispatcherTimer _historySearchTimer;
+    private readonly DispatcherTimer _historyMenuCloseTimer;
     private readonly DispatcherTimer _scheduledExtractTimer;
     private readonly DispatcherTimer _updateCheckTimer;
     private readonly SemaphoreSlim _historyRefreshGate = new(1, 1);
@@ -65,9 +66,14 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        CooperadoPanel.Configure(_historyStorageService, CooperadoCatalogStorageService, () => CanManageCooperados);
-        CooperadoPanel.OperationRequested += CooperadoPanel_OperationRequested;
+        CooperadoPanel.Configure(_historyStorageService, CooperadoCatalogStorageService, () => CanManageCooperados,
+            CooperadoViewMode.Operations);
+        CooperadoHistoryPanel.Configure(_historyStorageService, CooperadoCatalogStorageService, () => CanManageCooperados,
+            CooperadoViewMode.History);
+        CooperadoPanel.BatchRequested += CooperadoPanel_BatchRequested;
+        CooperadoPanel.CancelOpenOrderRequested += () => CancelOpenOrderButton_Click(CooperadoPanel, new RoutedEventArgs());
         CooperadoPanel.RefreshAnttRequested += CooperadoPanel_RefreshAnttRequested;
+        CooperadoHistoryPanel.PrepareRequested += CooperadoHistoryPanel_PrepareRequested;
         ApplicationVersionText.Text = $"Versão instalada {_appUpdateService.CurrentVersion}";
         _scheduledExtractCoordinatorService =
             new ScheduledExtractCoordinatorService(_historyStorageService);
@@ -112,6 +118,12 @@ public partial class MainWindow : Window
             Interval = TimeSpan.FromMilliseconds(450)
         };
         _historySearchTimer.Tick += HistorySearchTimer_Tick;
+        _historyMenuCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
+        _historyMenuCloseTimer.Tick += (_, _) =>
+        {
+            _historyMenuCloseTimer.Stop();
+            HistoryMenuPopup.IsOpen = false;
+        };
         _scheduledExtractTimer = new DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(30)
@@ -429,6 +441,7 @@ public partial class MainWindow : Window
         SidebarMappingButton.IsEnabled = canStartActivity && _isAdministrator;
         GmailSettingsButton.IsEnabled = canStartActivity && _isAdministrator;
         CooperadoPanel.SetAvailability(CanManageCooperados, !canStartActivity);
+        CooperadoHistoryPanel.SetAvailability(CanManageCooperados, !canStartActivity);
 
         ExecuteButton.IsEnabled = canStartActivity
             && _govSessionAuthenticated
@@ -486,7 +499,7 @@ public partial class MainWindow : Window
             _portalHadError = false;
             var portalWindow = new RntrcPortalWindow(
                 vehicles,
-                hideAutomationWindow: !_isAdministrator,
+                hideAutomationWindow: true,
                 allowGmailBrowserFallback: _isAdministrator,
                 authenticatedGovUserName: _authenticatedGovUserName)
             {
@@ -495,7 +508,7 @@ public partial class MainWindow : Window
             portalWindow.ActivityLogged += PortalWindow_ActivityLogged;
             portalWindow.ProcessingStatusChanged += PortalWindow_ProcessingStatusChanged;
             await ShowPortalWindowUntilClosedAsync(portalWindow);
-            CaptureEmailOutcome(portalWindow);
+            await CaptureEmailOutcomeAsync(portalWindow);
             portalWindow.ActivityLogged -= PortalWindow_ActivityLogged;
             portalWindow.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
             await SaveFinalBatchVehicleHistoryAsync(
@@ -599,7 +612,7 @@ public partial class MainWindow : Window
 
         var portalWindow = new RntrcPortalWindow(
             extractOnlyMode: true,
-            hideAutomationWindow: !_isAdministrator,
+            hideAutomationWindow: true,
             allowGmailBrowserFallback: _isAdministrator)
         {
             Owner = this
@@ -609,7 +622,7 @@ public partial class MainWindow : Window
         try
         {
             await ShowPortalWindowUntilClosedAsync(portalWindow);
-            CaptureEmailOutcome(portalWindow);
+            await CaptureEmailOutcomeAsync(portalWindow);
             if (portalWindow.AuthenticationRequired)
             {
                 InvalidateGovSession("Sessão expirada — entre novamente");
@@ -734,7 +747,7 @@ public partial class MainWindow : Window
 
         var portalWindow = new RntrcPortalWindow(
             cancelOpenOrderMode: true,
-            hideAutomationWindow: !_isAdministrator,
+            hideAutomationWindow: true,
             authenticatedGovUserName: _authenticatedGovUserName)
         {
             Owner = this
@@ -744,7 +757,7 @@ public partial class MainWindow : Window
         try
         {
             await ShowPortalWindowUntilClosedAsync(portalWindow);
-            CaptureEmailOutcome(portalWindow);
+            await CaptureEmailOutcomeAsync(portalWindow);
             if (portalWindow.AuthenticationRequired)
             {
                 InvalidateGovSession("Sessão expirada — entre novamente");
@@ -859,7 +872,7 @@ public partial class MainWindow : Window
     {
         Loaded -= MainWindow_Loaded;
         InitializeTrayIcon();
-        RefreshPendingEmailAlert();
+        await ReconcilePendingEmailAlertAsync();
         await HistoryStorageService.EnsureOneDriveRunningAsync();
         await RefreshHistoryAsync();
         if (!await TryDetectSharedHistoryAsync())
@@ -1044,6 +1057,7 @@ public partial class MainWindow : Window
         _scheduledExtractCoordinatorService.RemoveOwnPresence();
         _historyRefreshTimer.Stop();
         _historySearchTimer.Stop();
+        _historyMenuCloseTimer.Stop();
         _scheduledExtractTimer.Stop();
         _updateCheckTimer.Stop();
         _historyRefreshTimer.Tick -= HistoryRefreshTimer_Tick;
@@ -1061,8 +1075,11 @@ public partial class MainWindow : Window
     {
         await HistoryStorageService.EnsureOneDriveRunningAsync();
         await RefreshHistoryAsync();
+        await ReconcilePendingEmailAlertAsync();
         if (CanManageCooperados && CooperadoPanel.Visibility == Visibility.Visible && !_isRunning)
             await CooperadoPanel.RefreshAsync();
+        if (CanManageCooperados && CooperadoHistoryPanel.Visibility == Visibility.Visible && !_isRunning)
+            await CooperadoHistoryPanel.RefreshAsync();
         if (_isAdministrator && ConnectedUsersView.Visibility == Visibility.Visible)
         {
             await RefreshConnectedUsersAsync();
@@ -1362,7 +1379,7 @@ public partial class MainWindow : Window
         try
         {
             await ShowPortalWindowUntilClosedAsync(portalWindow);
-            CaptureEmailOutcome(portalWindow);
+            await CaptureEmailOutcomeAsync(portalWindow);
             success = portalWindow.EmailSent || portalWindow.ScheduledExtractAlreadyCovered;
             if (portalWindow.AuthenticationRequired)
             {
@@ -1604,7 +1621,9 @@ public partial class MainWindow : Window
 
     private void ShowOperationView()
     {
+        HistoryMenuPopup.IsOpen = false;
         CooperadoPanel.Visibility = Visibility.Collapsed;
+        CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Visible;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -1620,9 +1639,14 @@ public partial class MainWindow : Window
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
     }
 
-    private void HistoryNavButton_Click(object sender, RoutedEventArgs e)
+    private void HistoryVehiclesMenuButton_Click(object sender, RoutedEventArgs e)
+        => ShowVehicleHistoryView();
+
+    private void ShowVehicleHistoryView()
     {
+        HistoryMenuPopup.IsOpen = false;
         CooperadoPanel.Visibility = Visibility.Collapsed;
+        CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Visible;
@@ -1638,9 +1662,22 @@ public partial class MainWindow : Window
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
     }
 
+    private void HistoryMenu_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        _historyMenuCloseTimer.Stop();
+        HistoryMenuPopup.IsOpen = true;
+    }
+
+    private void HistoryMenu_MouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        _historyMenuCloseTimer.Stop();
+        _historyMenuCloseTimer.Start();
+    }
+
     private async void QuickVehicleCatalogNavButton_Click(object sender, RoutedEventArgs e)
     {
         CooperadoPanel.Visibility = Visibility.Collapsed;
+        CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -1750,6 +1787,7 @@ public partial class MainWindow : Window
         }
 
         CooperadoPanel.Visibility = Visibility.Collapsed;
+        CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -1774,6 +1812,7 @@ public partial class MainWindow : Window
         }
 
         CooperadoPanel.Visibility = Visibility.Collapsed;
+        CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -1798,6 +1837,7 @@ public partial class MainWindow : Window
         }
 
         CooperadoPanel.Visibility = Visibility.Collapsed;
+        CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -2158,8 +2198,11 @@ public partial class MainWindow : Window
         VehicleAnalysisNavButton.Visibility = Visibility.Collapsed;
         DatabaseInfoNavButton.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Visibility = Visibility.Collapsed;
-        if (CooperadoPanel.Visibility == Visibility.Visible) ShowOperationView();
+        HistoryCooperadosMenuButton.Visibility = Visibility.Collapsed;
+        if (CooperadoPanel.Visibility == Visibility.Visible || CooperadoHistoryPanel.Visibility == Visibility.Visible)
+            ShowOperationView();
         CooperadoPanel.SetAvailability(false, false);
+        CooperadoHistoryPanel.SetAvailability(false, false);
         _connectedUsers.Clear();
         VehicleAnalysisPanel.ClearAnalysis();
         if (ConnectedUsersView.Visibility == Visibility.Visible ||
@@ -2170,8 +2213,9 @@ public partial class MainWindow : Window
             VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
             DatabaseInfoView.Visibility = Visibility.Collapsed;
             CooperadoPanel.Visibility = Visibility.Collapsed;
-        CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
-        OperationView.Visibility = Visibility.Visible;
+            CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+            CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
+            OperationView.Visibility = Visibility.Visible;
             OperationNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
             HistoryNavButton.Style = (Style)FindResource("NavButtonStyle");
             ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
@@ -2194,9 +2238,9 @@ public partial class MainWindow : Window
         ConnectedUsersNavButton.Visibility = mappingVisibility;
         VehicleAnalysisNavButton.Visibility = mappingVisibility;
         DatabaseInfoNavButton.Visibility = mappingVisibility;
-        CooperadoNavButton.Visibility = CanManageCooperados
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        var cooperadoVisibility = _isAdministrator ? Visibility.Visible : Visibility.Collapsed;
+        CooperadoNavButton.Visibility = cooperadoVisibility;
+        HistoryCooperadosMenuButton.Visibility = cooperadoVisibility;
         UpdateGmailSettingsDisplay();
         GovSessionTitleText.Text = _isAdministrator
             ? "ADMINISTRADOR GOV.BR ATIVO"

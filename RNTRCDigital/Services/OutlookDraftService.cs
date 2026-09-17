@@ -218,7 +218,8 @@ public sealed class OutlookEmailService
         IReadOnlyList<RntrcVehicleEmailResult> vehicleResults,
         RntrcFleetAuditResult? fleetAudit = null,
         bool attachmentIncluded = true,
-        string? attachmentWarning = null)
+        string? attachmentWarning = null,
+        string? anttSummary = null)
     {
         var operations = vehicleResults.Count == 0
             ? string.Empty
@@ -250,6 +251,11 @@ public sealed class OutlookEmailService
         var operationSection = string.IsNullOrEmpty(operations)
             ? string.Empty
             : $"<div style=\"margin:0 0 16px 0;\">{operations}</div>";
+        var summarySection = string.IsNullOrWhiteSpace(anttSummary)
+            ? string.Empty
+            : "<div style=\"margin:0 0 16px 0;padding:12px 14px;border:1px solid #D8D9D5;" +
+              "background:#F7F7F3;line-height:1.45;\"><strong>RESUMO CONFIRMADO PELA ANTT</strong><br>" +
+              WebUtility.HtmlEncode(anttSummary).Replace("\r\n", "<br>").Replace("\n", "<br>") + "</div>";
 
         var attachmentSection = attachmentIncluded
             ? "<p style=\"margin:0 0 16px 0;\">Segue em anexo o extrato atualizado do RNTRC.</p>"
@@ -261,6 +267,7 @@ public sealed class OutlookEmailService
 
         return "<html><body style=\"font-family:Calibri,Arial,sans-serif;font-size:11pt;color:#111111;\">" +
                "<p style=\"margin:0 0 16px 0;\">Prezados,</p>" +
+               summarySection +
                operationSection +
                BuildFleetAuditHtml(fleetAudit) +
                attachmentSection +
@@ -272,7 +279,8 @@ public sealed class OutlookEmailService
         IReadOnlyList<RntrcVehicleEmailResult> vehicleResults,
         RntrcFleetAuditResult? fleetAudit = null,
         bool attachmentIncluded = true,
-        string? attachmentWarning = null)
+        string? attachmentWarning = null,
+        string? anttSummary = null)
     {
         var operations = vehicleResults.Count == 0
             ? string.Empty
@@ -295,6 +303,10 @@ public sealed class OutlookEmailService
         var operationSection = string.IsNullOrEmpty(operations)
             ? string.Empty
             : operations + Environment.NewLine + Environment.NewLine;
+        var summarySection = string.IsNullOrWhiteSpace(anttSummary)
+            ? string.Empty
+            : "RESUMO CONFIRMADO PELA ANTT" + Environment.NewLine + anttSummary.Trim() +
+              Environment.NewLine + Environment.NewLine;
 
         var attachmentSection = attachmentIncluded
             ? "Segue em anexo o extrato atualizado do RNTRC."
@@ -303,6 +315,7 @@ public sealed class OutlookEmailService
                 : attachmentWarning;
 
         return "Prezados," + Environment.NewLine + Environment.NewLine +
+               summarySection +
                operationSection +
                BuildFleetAuditPlainText(fleetAudit) +
                attachmentSection + Environment.NewLine + Environment.NewLine +
@@ -318,13 +331,18 @@ public sealed class OutlookEmailService
 
         const string heading =
             "<div style=\"margin:18px 0 6px 0;font-weight:700;\">CONFERÊNCIA GERAL DA FROTA</div>";
+        var coverageWarning = string.IsNullOrWhiteSpace(audit.ComparisonCoverageWarning)
+            ? string.Empty
+            : "<div style=\"margin:0 0 12px 0;padding:10px 12px;border:1px solid #E5A000;" +
+              "background:#FFF4CE;color:#7A4B00;font-weight:700;line-height:1.45;\">" +
+              WebUtility.HtmlEncode(audit.ComparisonCoverageWarning) + "</div>";
         if (!audit.Parsed)
         {
             var error = WebUtility.HtmlEncode(
                 string.IsNullOrWhiteSpace(audit.ErrorMessage)
                     ? "O formato do extrato não pôde ser interpretado."
                     : audit.ErrorMessage);
-            return heading +
+            return heading + coverageWarning +
                    $"<div style=\"margin:0 0 16px 0;color:#9A6700;\">A conferência automática não foi concluída: {error}</div>";
         }
 
@@ -332,7 +350,7 @@ public sealed class OutlookEmailService
         var count = audit.CurrentVehicleCount.ToString("N0", culture);
         if (audit.BaselineCreated)
         {
-            return heading +
+            return heading + coverageWarning +
                    $"<div style=\"margin:0 0 16px 0;color:#4F5358;\">{count} veículos foram conferidos. " +
                    "Esta é a primeira fotografia da frota; as próximas emissões apontarão placas que deixarem de constar no RNTRC.</div>";
         }
@@ -350,7 +368,7 @@ public sealed class OutlookEmailService
         {
             details +=
                 "<div style=\"margin:0 0 16px 0;line-height:1.45;color:#18794E;font-weight:700;\">Nenhuma retirada externa foi identificada desde o extrato anterior.</div>";
-            return heading + details;
+            return heading + coverageWarning + details;
         }
 
         var removals = string.Join(
@@ -358,7 +376,7 @@ public sealed class OutlookEmailService
             audit.UnexpectedRemovals.Select(vehicle =>
                 "<div style=\"margin:0;line-height:1.45;color:#C62828;font-weight:700;\">" +
                 $"RETIRADA NÃO PREVISTA - PLACA {WebUtility.HtmlEncode(vehicle.Plate)} - RENAVAN {WebUtility.HtmlEncode(vehicle.Renavam)}</div>"));
-        return heading + details +
+        return heading + coverageWarning + details +
                "<div style=\"margin:6px 0 2px 0;color:#C62828;font-weight:700;\">ATENÇÃO: PLACAS QUE NÃO CONSTAM MAIS NA FROTA</div>" +
                $"<div style=\"margin:0 0 16px 0;\">{removals}</div>";
     }
@@ -372,6 +390,10 @@ public sealed class OutlookEmailService
 
         var culture = CultureInfo.GetCultureInfo("pt-BR");
         var lines = new List<string> { "CONFERÊNCIA GERAL DA FROTA" };
+        if (!string.IsNullOrWhiteSpace(audit.ComparisonCoverageWarning))
+        {
+            lines.Add(audit.ComparisonCoverageWarning);
+        }
         if (!audit.Parsed)
         {
             lines.Add("A conferência automática não foi concluída: " +

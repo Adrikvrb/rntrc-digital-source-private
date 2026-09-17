@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -10,6 +12,12 @@ using RNTRCDigital.Services;
 
 namespace RNTRCDigital;
 
+public enum CooperadoViewMode
+{
+    Operations,
+    History
+}
+
 public partial class CooperadoView : UserControl
 {
     private HistoryStorageService? _history;
@@ -20,23 +28,49 @@ public partial class CooperadoView : UserControl
     private CooperadoCatalogSnapshot? _snapshot;
     private bool _busy;
     private int _refreshVersion;
+    private CooperadoViewMode _mode;
+    private readonly ObservableCollection<CooperadoRequestItem> _requestItems = [];
 
-    public event Action<CooperadoRequest>? OperationRequested;
+    public event Action<IReadOnlyList<CooperadoRequest>>? BatchRequested;
+    public event Action? CancelOpenOrderRequested;
     public event Action? RefreshAnttRequested;
+    public event Action<CooperadoRequest>? PrepareRequested;
 
     public CooperadoView()
     {
         InitializeComponent();
         StartDatePicker.SelectedDate = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
         EndDatePicker.SelectedDate = DateTime.Today;
+        CooperadoItemsControl.ItemsSource = _requestItems;
+        AddRequestItem(OperationType.Include);
         SetAvailability(false, false);
     }
 
-    internal void Configure(HistoryStorageService history, CooperadoCatalogStorageService catalog, Func<bool> authorized)
+    internal void Configure(HistoryStorageService history, CooperadoCatalogStorageService catalog,
+        Func<bool> authorized, CooperadoViewMode mode = CooperadoViewMode.Operations)
     {
         _history = history;
         _catalog = catalog;
         _authorized = authorized;
+        _mode = mode;
+        ApplyMode();
+    }
+
+    private void ApplyMode()
+    {
+        var historyMode = _mode == CooperadoViewMode.History;
+        ViewTitleText.Text = historyMode ? "Histórico de cooperados" : "Inclusão/exclusão de cooperado";
+        ViewDescriptionText.Text = historyMode
+            ? "Consulte inclusões e exclusões de cooperados e prepare uma nova ação a partir de um registro."
+            : "Prepare alterações de cooperados e confira a base vinculada à ANTT.";
+        RequestArea.Visibility = historyMode ? Visibility.Collapsed : Visibility.Visible;
+        RequestColumn.Width = historyMode ? new GridLength(0) : new GridLength(1.22, GridUnitType.Star);
+        WorkspaceSpacerColumn.Width = historyMode ? new GridLength(0) : new GridLength(22);
+        RecordsCard.SetValue(Grid.ColumnProperty, historyMode ? 0 : 2);
+        RecordsCard.SetValue(Grid.ColumnSpanProperty, historyMode ? 3 : 1);
+        HistoryTab.Visibility = historyMode ? Visibility.Visible : Visibility.Collapsed;
+        CatalogTab.Visibility = historyMode ? Visibility.Collapsed : Visibility.Visible;
+        RecordsTabs.SelectedItem = historyMode ? HistoryTab : CatalogTab;
     }
 
     public void SetAvailability(bool allowed, bool busy)
@@ -47,6 +81,7 @@ public partial class CooperadoView : UserControl
         CatalogGrid.IsEnabled = allowed && !busy;
         ReadAnttButton.IsEnabled = allowed && !busy;
         RefreshHistoryButton.IsEnabled = allowed && !busy;
+        ExportHistoryButton.IsEnabled = allowed && !busy;
         ExportCatalogButton.IsEnabled = allowed && _snapshot is not null;
         OperationProgress.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         if (!allowed)
@@ -55,9 +90,7 @@ public partial class CooperadoView : UserControl
             _snapshot = null;
             _catalogRows = [];
             _historyRows = [];
-            DocumentTextBox.Clear();
-            NameTextBox.Clear();
-            ConfirmCheckBox.IsChecked = false;
+            ResetRequest();
             ApplyFilters();
         }
         UpdateForm();
@@ -90,7 +123,8 @@ public partial class CooperadoView : UserControl
             if (!_authorized() || version != _refreshVersion) return;
             _snapshot = snapshot;
             _catalogRows = snapshot?.Items.Select(item => new CooperadoCatalogDisplayRow(item)).ToArray() ?? [];
-            var names = _catalogRows.GroupBy(item => item.Document).ToDictionary(group => group.Key, group => group.First().Name);
+            var names = _catalogRows.GroupBy(item => CooperadoRequest.Digits(item.Document))
+                .ToDictionary(group => group.Key, group => group.First().Name);
             _historyRows = records.Where(CooperadoHistoryRow.IsCooperadoRecord)
                 .OrderByDescending(record => record.CreatedAt)
                 .Select(record => new CooperadoHistoryRow(record, names.GetValueOrDefault(CooperadoRequest.Digits(record.Plate))))
@@ -112,7 +146,35 @@ public partial class CooperadoView : UserControl
         }
     }
 
-    public void ShowCatalog() => RecordsTabs.SelectedIndex = 1;
+    public void ShowCatalog()
+    {
+        if (_mode == CooperadoViewMode.Operations) RecordsTabs.SelectedItem = CatalogTab;
+    }
+
+    public void ResetRequest()
+    {
+        foreach (var item in _requestItems) item.PropertyChanged -= RequestItem_PropertyChanged;
+        _requestItems.Clear();
+        AddRequestItem(OperationType.Include);
+        ConfirmCheckBox.IsChecked = false;
+        UpdateForm();
+    }
+
+    public void ApplyBatchResult(IReadOnlyList<CooperadoOperationResult> operations)
+    {
+        var failed = operations.Where(operation => !operation.Succeeded).ToArray();
+        foreach (var item in _requestItems) item.PropertyChanged -= RequestItem_PropertyChanged;
+        _requestItems.Clear();
+        foreach (var operation in failed)
+        {
+            var item = AddRequestItem(operation.Request.OperationType);
+            item.Document = operation.Request.Document;
+            item.ExpectedName = operation.Request.ExpectedName;
+        }
+        if (_requestItems.Count == 0) AddRequestItem(OperationType.Include);
+        ConfirmCheckBox.IsChecked = false;
+        UpdateForm();
+    }
 
     private void CatalogGrid_SizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -123,27 +185,62 @@ public partial class CooperadoView : UserControl
     public void PrepareRequest(string document, string name, OperationType operation)
     {
         if (!_authorized() || _busy) return;
-        DocumentTextBox.Text = CooperadoHistoryRow.FormatDocument(document);
-        NameTextBox.Text = name;
-        IncludeOption.IsChecked = operation == OperationType.Include;
-        ExcludeOption.IsChecked = operation == OperationType.Exclude;
+        if (_mode == CooperadoViewMode.History)
+        {
+            PrepareRequested?.Invoke(new CooperadoRequest(
+                CooperadoRequest.Digits(document), name, operation));
+            return;
+        }
+        var digits = CooperadoRequest.Digits(document);
+        var target = _requestItems.FirstOrDefault(item =>
+            string.IsNullOrWhiteSpace(item.Document) && string.IsNullOrWhiteSpace(item.ExpectedName));
+        if (target is not null && target.OperationType != operation)
+        {
+            target.PropertyChanged -= RequestItem_PropertyChanged;
+            _requestItems.Remove(target);
+            target = null;
+        }
+        if (target is null)
+        {
+            target = AddRequestItem(operation);
+        }
+        target.Document = digits;
+        target.ExpectedName = name;
         ConfirmCheckBox.IsChecked = false;
         SetStatus(operation == OperationType.Exclude
             ? "Exclusão preparada. Confira o cooperado e confirme os dados para continuar."
             : "Inclusão preparada. Confira o cooperado e confirme os dados para continuar.");
-        if (string.IsNullOrWhiteSpace(name)) NameTextBox.Focus();
-        else DocumentTextBox.Focus();
         UpdateForm();
     }
 
     private void UpdateForm()
     {
         if (ExecuteCooperadoButton is null) return;
-        var valid = CooperadoRequest.IsValidDocument(DocumentTextBox.Text) && !string.IsNullOrWhiteSpace(NameTextBox.Text);
+        var duplicates = _requestItems.Where(item => CooperadoRequest.IsValidDocument(item.Document))
+            .GroupBy(item => CooperadoRequest.Digits(item.Document))
+            .Any(group => group.Count() > 1);
+        var valid = _requestItems.Count > 0 && _requestItems.All(item => item.IsValid) && !duplicates;
+        var inclusions = _requestItems.Count(item => item.OperationType == OperationType.Include);
+        var exclusions = _requestItems.Count - inclusions;
+        var summary = new List<string>
+        {
+            _requestItems.Count == 1 ? "1 cooperado" : $"{_requestItems.Count} cooperados"
+        };
+        if (inclusions > 0) summary.Add(inclusions == 1 ? "1 inclusão" : $"{inclusions} inclusões");
+        if (exclusions > 0) summary.Add(exclusions == 1 ? "1 exclusão" : $"{exclusions} exclusões");
+        if (duplicates) summary.Add("CPF/CNPJ duplicado");
+        BatchSummaryText.Text = string.Join(" • ", summary);
+        BatchSummaryText.Foreground = (Brush)FindResource(duplicates ? "DangerBrush" : "MutedText");
         ExecuteCooperadoButton.IsEnabled = _authorized() && !_busy && valid && ConfirmCheckBox.IsChecked == true;
-        ExecuteCooperadoButton.Content = ExcludeOption.IsChecked == true ? "Preparar exclusão" : "Preparar inclusão";
-        ValidationText.Text = DocumentTextBox.Text.Length > 0 && !CooperadoRequest.IsValidDocument(DocumentTextBox.Text)
-            ? "Informe um CPF ou CNPJ válido." : "";
+        ExecuteCooperadoButtonText.Text = _requestItems.Count == 1
+            ? "Abrir pedido real com 1 cooperado"
+            : $"Abrir pedido real com {_requestItems.Count} cooperados";
+        ValidationText.Text = duplicates
+            ? "O mesmo CPF/CNPJ não pode aparecer mais de uma vez no pedido."
+            : "";
+        ValidationText.Visibility = string.IsNullOrEmpty(ValidationText.Text)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
     }
     private void FormChanged(object sender, RoutedEventArgs e) => UpdateForm();
     private void FilterChanged(object sender, RoutedEventArgs e) => ApplyFilters();
@@ -152,21 +249,63 @@ public partial class CooperadoView : UserControl
         if (IsLoaded) await RefreshAsync();
     }
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
+    private async void ExportHistory_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_authorized() || _busy || _history is null || _catalog is null) return;
+        ExportHistoryButton.IsEnabled = false;
+        try
+        {
+            var recordsTask = _history.LoadRangeAsync(HistoryStorageService.HistoryStartDate, DateTime.Today);
+            var catalogTask = _catalog.LoadLatestAsync();
+            var records = await recordsTask;
+            var catalog = await catalogTask;
+            if (!_authorized()) return;
+            var path = CooperadoHistoryReportService.Create(catalog?.Items ?? [], records, DateTime.Now);
+            HistorySummaryText.Text = $"Relatório completo exportado para {path}";
+        }
+        catch (Exception ex)
+        {
+            HistorySummaryText.Text = "Falha ao exportar o relatório: " + SafeError.Message(ex);
+        }
+        finally
+        {
+            ExportHistoryButton.IsEnabled = _authorized() && !_busy;
+        }
+    }
     private void Execute_Click(object sender, RoutedEventArgs e)
     {
         UpdateForm();
         if (!ExecuteCooperadoButton.IsEnabled) return;
-        var request = new CooperadoRequest(CooperadoRequest.Digits(DocumentTextBox.Text),
-            NameTextBox.Text.Trim(), ExcludeOption.IsChecked == true ? OperationType.Exclude : OperationType.Include);
-        OperationRequested?.Invoke(request);
+        BatchRequested?.Invoke(_requestItems.Select(item => item.ToRequest()).ToArray());
     }
-    private void Clear_Click(object sender, RoutedEventArgs e)
+
+    private CooperadoRequestItem AddRequestItem(OperationType operation)
     {
-        if (_busy) return;
-        DocumentTextBox.Clear();
-        NameTextBox.Clear();
+        var item = new CooperadoRequestItem(operation);
+        item.PropertyChanged += RequestItem_PropertyChanged;
+        _requestItems.Add(item);
         ConfirmCheckBox.IsChecked = false;
-        IncludeOption.IsChecked = true;
+        UpdateForm();
+        return item;
+    }
+    private void AddInclusion_Click(object sender, RoutedEventArgs e) => AddRequestItem(OperationType.Include);
+    private void AddExclusion_Click(object sender, RoutedEventArgs e) => AddRequestItem(OperationType.Exclude);
+    private void CancelOpenOrder_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_busy && _authorized()) CancelOpenOrderRequested?.Invoke();
+    }
+    private void RemoveCooperado_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy || sender is not FrameworkElement { DataContext: CooperadoRequestItem item }) return;
+        item.PropertyChanged -= RequestItem_PropertyChanged;
+        _requestItems.Remove(item);
+        if (_requestItems.Count == 0) AddRequestItem(OperationType.Include);
+        ConfirmCheckBox.IsChecked = false;
+        UpdateForm();
+    }
+    private void RequestItem_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (ConfirmCheckBox.IsChecked == true) ConfirmCheckBox.IsChecked = false;
         UpdateForm();
     }
     private void HistoryAction_Click(object sender, RoutedEventArgs e)

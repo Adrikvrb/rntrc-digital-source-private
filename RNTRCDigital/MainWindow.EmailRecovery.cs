@@ -8,19 +8,23 @@ namespace RNTRCDigital;
 public partial class MainWindow
 {
     private readonly EmailDeliveryStore _emailDeliveryStore = new();
+    private readonly SemaphoreSlim _pendingEmailReconcileGate = new(1, 1);
+    private readonly HashSet<string> _dismissedPendingEmailIds = new(StringComparer.Ordinal);
 
-    private void CaptureEmailOutcome(RntrcPortalWindow portal)
+    private async Task CaptureEmailOutcomeAsync(RntrcPortalWindow portal)
     {
         RefreshPendingEmailAlert();
         if (portal.PendingEmail is { Confirmed: false } pending &&
             !string.IsNullOrWhiteSpace(portal.EmailFailureMessage))
         {
+            _dismissedPendingEmailIds.Remove(pending.Id);
             // Também mostra a pendência se a gravação local encontrou um problema.
             var items = (PendingEmailList.ItemsSource as IEnumerable<EmailDeliveryRequest> ?? []).ToList();
             if (!items.Any(item => item.Id == pending.Id)) items.Add(pending);
             PendingEmailList.ItemsSource = items;
             PendingEmailAlert.Visibility = Visibility.Visible;
         }
+        await ReconcilePendingEmailAlertAsync();
     }
 
     private void RefreshPendingEmailAlert()
@@ -28,8 +32,9 @@ public partial class MainWindow
         try
         {
             var pending = _emailDeliveryStore.LoadPending();
-            PendingEmailList.ItemsSource = pending;
-            PendingEmailAlert.Visibility = pending.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            var visible = pending.Where(item => !_dismissedPendingEmailIds.Contains(item.Id)).ToArray();
+            PendingEmailList.ItemsSource = visible;
+            PendingEmailAlert.Visibility = visible.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             PendingEmailStorageError.Text = "";
         }
         catch (Exception ex)
@@ -39,25 +44,102 @@ public partial class MainWindow
         }
     }
 
+    private void ClosePendingEmailAlert_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var item in PendingEmailList.ItemsSource as IEnumerable<EmailDeliveryRequest> ?? [])
+            _dismissedPendingEmailIds.Add(item.Id);
+        PendingEmailAlert.Visibility = Visibility.Collapsed;
+    }
+
+    private async Task ReconcilePendingEmailAlertAsync(bool requestSynchronization = false)
+    {
+        if (!await _pendingEmailReconcileGate.WaitAsync(0)) return;
+        try
+        {
+            var pendingItems = _emailDeliveryStore.LoadPending();
+            if (pendingItems.Count == 0) return;
+            var deliveryService = new EmailDeliveryService(_emailDeliveryStore);
+            foreach (var pending in pendingItems.Where(item => item.SubmissionStarted))
+            {
+                var result = await deliveryService.ReconcileAsync(pending, requestSynchronization);
+                if (result.Sent)
+                {
+                    await CompleteConfirmedEmailArtifactsAsync(pending, result);
+                    _dismissedPendingEmailIds.Remove(pending.Id);
+                }
+            }
+        }
+        catch
+        {
+            // A faixa continua exibindo a pendência original; a próxima atualização tenta novamente.
+        }
+        finally
+        {
+            _pendingEmailReconcileGate.Release();
+            RefreshPendingEmailAlert();
+        }
+    }
+
+    private async Task<string> CompleteConfirmedEmailArtifactsAsync(
+        EmailDeliveryRequest pending,
+        OutlookSendResult result)
+    {
+        if (!result.Sent || !result.AttachmentIncluded) return "";
+        var detail = "";
+        if (pending.FleetSnapshot is not null && !pending.FleetSnapshotCommitted)
+        {
+            var auditService = new FleetExtractAuditService(_historyStorageService);
+            detail += " " + await auditService.CommitAsync(pending.FleetSnapshot);
+            pending.FleetSnapshotCommitted = true;
+            _emailDeliveryStore.Save(pending);
+        }
+        if (!string.IsNullOrWhiteSpace(pending.AttachmentPath) && File.Exists(pending.AttachmentPath))
+        {
+            try
+            {
+                File.Delete(pending.AttachmentPath);
+                detail += " A cópia local do extrato foi excluída após a confirmação do envio.";
+            }
+            catch (Exception ex)
+            {
+                detail += " A cópia local permanece: " + SafeError.Message(ex);
+            }
+        }
+        return detail.Trim();
+    }
+
     private async void RetryEmail_Click(object sender, RoutedEventArgs e)
     {
         if (_isRunning || IsUpdateRestartCommitted ||
             sender is not FrameworkElement { DataContext: EmailDeliveryRequest pending }) return;
+        pending.IsRetrying = true;
         _isRunning = true;
         UpdateFormState();
         try
         {
             // Sem portal, pedido, inclusão, exclusão, emissão ou novo download.
-            var result = await new EmailDeliveryService(_emailDeliveryStore).SendAsync(pending);
+            var deliveryService = new EmailDeliveryService(_emailDeliveryStore);
+            var result = await deliveryService.SendAsync(pending, allowExplicitResubmission: true);
+            if (!result.Sent &&
+                result.FailureKind is OutlookFailureKind.MissingPdf or OutlookFailureKind.InvalidPdf)
+            {
+                pending.SendWithoutAttachment = true;
+                pending.AttachmentPath = "";
+                pending.AttachmentSha256 = "";
+                pending.AttachmentWarning =
+                    "Não foi possível anexar o PDF preservado. O e-mail contém o resumo das modificações realizadas. Motivo: " +
+                    SafeError.Sanitize(result.Message);
+                pending.SubmissionStarted = false;
+                pending.LastError = "";
+                pending.FailureKind = OutlookFailureKind.None;
+                _emailDeliveryStore.Save(pending);
+                result = await deliveryService.SendAsync(pending, allowExplicitResubmission: true);
+            }
             var detail = pending.AnttSummary + " " + result.Message +
                 " Lote: " + pending.Id + "." +
                 (string.IsNullOrWhiteSpace(pending.AttachmentPath) ? "" : " PDF: " + pending.AttachmentPath);
-            if (result.Sent && result.AttachmentIncluded &&
-                !string.IsNullOrWhiteSpace(pending.AttachmentPath))
-            {
-                try { File.Delete(pending.AttachmentPath); }
-                catch (Exception ex) { detail += " A cópia local permanece: " + SafeError.Message(ex); }
-            }
+            var completionDetail = await CompleteConfirmedEmailArtifactsAsync(pending, result);
+            if (!string.IsNullOrWhiteSpace(completionDetail)) detail += " " + completionDetail;
             if (result.Sent && !result.AttachmentIncluded)
             {
                 detail += " " + (string.IsNullOrWhiteSpace(pending.AttachmentWarning)
@@ -67,7 +149,7 @@ public partial class MainWindow
             var deliveryComplete = result.Sent && result.AttachmentIncluded;
             var record = await _historyStorageService.SaveAsync(new OperationRecord(
                 "E-mail " + pending.Id, "Reenvio de extrato", DateTime.Now,
-                deliveryComplete ? OperationStatus.Success : OperationStatus.Error,
+                result.Sent ? OperationStatus.Success : OperationStatus.Error,
                 detail, GovUserName: pending.GovUserName));
             _operations.Insert(0, record);
             MessageBox.Show(
@@ -84,6 +166,7 @@ public partial class MainWindow
         }
         finally
         {
+            pending.IsRetrying = false;
             RefreshPendingEmailAlert();
             _isRunning = false;
             UpdateFormState();

@@ -22,95 +22,298 @@ public sealed record CooperadoWorkflowResult(
     bool Succeeded,
     int PagesChecked,
     string Message,
-    IReadOnlyList<CooperadoCatalogEntry>? Cooperados = null);
+    IReadOnlyList<CooperadoCatalogEntry>? Cooperados = null)
+{
+    public string ResolvedName { get; init; } = "";
+    public IReadOnlyList<CooperadoOperationResult> Operations { get; init; } = [];
+    public bool OrderMayRemainOpen { get; init; }
+}
+public sealed record CooperadoOperationResult(
+    CooperadoRequest Request,
+    string ResolvedName,
+    bool Succeeded,
+    string Message);
 
 public sealed class CooperadoWorkflowService(
     Func<string, Task<CooperadoPageState>> portal,
-    Func<string, Task<bool>> confirm,
     Func<bool> authorized,
     Action<string> report,
-    Func<Task>? pause = null)
+    Func<Task>? pause = null,
+    Action<CooperadoRequest>? selectRequest = null)
 {
     private readonly Func<Task> _pause = pause ?? (() => Task.Delay(500));
     private int _pagesChecked;
     private const int MaximumPages = 1000;
+    private const int MaximumProcessingAttempts = 3;
     private string _stage = "abertura";
     private bool _orderCreated;
     private IReadOnlyList<CooperadoCatalogEntry> _lastCompleteSnapshot = [];
 
-    public async Task<CooperadoWorkflowResult> RunAsync(CooperadoRequest request)
+    public Task<CooperadoWorkflowResult> RunAsync(CooperadoRequest request) => RunBatchAsync([request]);
+
+    public async Task<CooperadoWorkflowResult> RunBatchAsync(IReadOnlyList<CooperadoRequest> requests)
     {
+        var results = new Dictionary<string, CooperadoOperationResult>(StringComparer.Ordinal);
         try
         {
             RequireAccess();
-            if (!CooperadoRequest.IsValidDocument(request.Document) || string.IsNullOrWhiteSpace(request.ExpectedName))
-                throw new InvalidOperationException("Informe um CPF/CNPJ válido e o nome completo do cooperado.");
+            if (requests.Count == 0)
+                throw new InvalidOperationException("Adicione ao menos um cooperado ao pedido.");
+            if (requests.Any(request => !CooperadoRequest.IsValidDocument(request.Document) ||
+                                        string.IsNullOrWhiteSpace(request.ExpectedName)))
+                throw new InvalidOperationException("Informe um CPF/CNPJ válido e um nome de referência. O CPF/CNPJ é o identificador principal.");
+            if (requests.GroupBy(request => CooperadoRequest.Digits(request.Document)).Any(group => group.Count() > 1))
+                throw new InvalidOperationException("O mesmo CPF/CNPJ não pode aparecer mais de uma vez no pedido.");
             await WaitAsync("prepare", "ready");
-            if (!await confirm("Criar um pedido real de alteração de dados para " + request.OperationLabel.ToLowerInvariant() +
-                "?\n\nCoopertral: 86.442.720/0001-22\nCooperado: " + request.ExpectedName + "\nCPF/CNPJ: " + request.Document))
-                return new(false, 0, "Operação cancelada antes da criação do pedido.");
             _stage = "criação do pedido";
             await ActAsync("create");
-            await WaitAsync("order", "order");
             _orderCreated = true;
+            await WaitAsync("order", "order");
             await ActAsync("tab");
-            var match = await ScanAsync(request);
-            if (request.OperationType == OperationType.Exclude)
+            var pending = requests.ToList();
+            for (var processingAttempt = 1;
+                 processingAttempt <= MaximumProcessingAttempts && pending.Count > 0;
+                 processingAttempt++)
             {
-                if (!match.Found) throw new InvalidOperationException(
-                    $"Cooperado não encontrado após verificar {_pagesChecked} página(s), até o final comprovado da lista.");
-                _stage = "retorno à página do cooperado";
-                await ActAsync("page:" + match.Page);
-                match = await WaitAsync("table", "table", page => page.Page == match.Page && page.Found);
-                if (!SameName(match.Name, request.ExpectedName))
-                    throw new InvalidOperationException("O nome do cooperado mudou antes da confirmação de exclusão.");
-                _stage = "confirmação de exclusão";
-                if (!await confirm("Confirme os dados encontrados na ANTT antes de excluir:\n\n" + match.Details +
-                    "\n\nCPF/CNPJ solicitado: " + request.Document + "\nExcluir este cooperado e finalizar o pedido?"))
-                    throw new InvalidOperationException("Exclusão cancelada pelo usuário antes de alterar o cooperado.");
-                await ActAsync("delete");
-                await WaitAsync("delete-dialog", "delete-dialog");
-                await ActAsync("delete-confirm");
-                await WaitAsync("table", "table");
-                if ((await ScanAsync(request)).Found)
-                    throw new InvalidOperationException("A ANTT não confirmou a retirada do cooperado da lista do pedido.");
-            }
-            else
-            {
-                if (match.Found) throw new InvalidOperationException("O CPF/CNPJ já consta na lista de cooperados: " + match.Details);
-                _stage = "inclusão do cooperado";
-                await ActAsync("add");
-                await WaitAsync("add-dialog", "add-dialog");
-                await ActAsync("fill");
-                var fields = await WaitAsync("fields", "fields");
-                if (fields.Document != request.Document || !SameName(fields.Name, request.ExpectedName))
-                    throw new InvalidOperationException("Os dados retornados pela ANTT divergem do cooperado solicitado.");
+                var failedThisPass = new List<CooperadoRequest>();
+                foreach (var request in pending)
+                {
+                    selectRequest?.Invoke(request);
+                    report($"Tentativa {processingAttempt}/{MaximumProcessingAttempts} — " +
+                        $"{request.OperationLabel.ToLowerInvariant()} de " +
+                        $"{CooperadoHistoryRow.FormatDocument(request.Document)}.");
+                    try
+                    {
+                        var resolvedName = await ApplyRequestAsync(
+                            request,
+                            allowAlreadyApplied: processingAttempt > 1);
+                        results[CooperadoRequest.Digits(request.Document)] = new(
+                            request,
+                            resolvedName,
+                            true,
+                            BuildSuccessMessage(request, resolvedName));
+                    }
+                    catch (Exception ex)
+                    {
+                        var errorMessage = SafeError.Message(ex) + $" Etapa: {_stage}.";
+                        report($"{request.OperationLabel} de {CooperadoHistoryRow.FormatDocument(request.Document)}: {errorMessage}");
+                        var canRetry = ex is not CooperadoBusinessException &&
+                            processingAttempt < MaximumProcessingAttempts;
+                        if (!await RecoverOrderScreenAsync())
+                            throw new InvalidOperationException(
+                                "Não foi possível recuperar a tela do pedido depois do erro em " +
+                                CooperadoHistoryRow.FormatDocument(request.Document) + ". " + errorMessage);
+                        if (canRetry)
+                        {
+                            failedThisPass.Add(request);
+                            report($"A tentativa {processingAttempt}/{MaximumProcessingAttempts} falhou. " +
+                                "Este cooperado será repetido depois dos demais.");
+                        }
+                        else
+                        {
+                            results[CooperadoRequest.Digits(request.Document)] = new(
+                                request,
+                                request.ExpectedName.Trim(),
+                                false,
+                                errorMessage);
+                        }
+                    }
+                }
 
-                if (!await confirm("Confirme os dados retornados pela ANTT/Receita Federal:\n\n" +
-                    fields.Details + "\n\nSalvar a inclusão e finalizar o pedido?"))
-                    throw new InvalidOperationException("Inclusão cancelada pelo usuário antes de salvar o cooperado.");
-                await ActAsync("save");
-                await WaitAsync("table", "table");
-                if (!(await ScanAsync(request)).Found)
-                    throw new InvalidOperationException("A inclusão não foi confirmada na lista de cooperados do pedido.");
+                pending = failedThisPass;
+                if (pending.Count > 0 && processingAttempt < MaximumProcessingAttempts)
+                {
+                    report($"Passagem {processingAttempt} concluída. Repetindo {pending.Count} cooperado(s) " +
+                        $"com erro na tentativa {processingAttempt + 1}/{MaximumProcessingAttempts}.");
+                    await _pause();
+                }
+            }
+
+            var operations = requests.Select(request =>
+            {
+                var key = CooperadoRequest.Digits(request.Document);
+                return results.TryGetValue(key, out var result)
+                    ? result
+                    : new CooperadoOperationResult(
+                        request,
+                        request.ExpectedName.Trim(),
+                        false,
+                        "O item não chegou a ser processado.");
+            }).ToArray();
+            var completed = operations.Where(item => item.Succeeded).ToArray();
+            var failed = operations.Where(item => !item.Succeeded).ToArray();
+            if (completed.Length == 0)
+            {
+                await CancelCurrentOrderAsync();
+                var cancelledMessage =
+                    $"Nenhuma das {operations.Length} alteração(ões) de cooperado pôde ser registrada. " +
+                    "O pedido vazio foi cancelado na ANTT. " +
+                    string.Join(" ", failed.Select(item =>
+                        $"{item.Request.OperationLabel} {CooperadoHistoryRow.FormatDocument(item.Request.Document)}: {item.Message}"));
+                return new(true, _pagesChecked, cancelledMessage, _lastCompleteSnapshot)
+                {
+                    ResolvedName = operations.Length == 1 ? operations[0].ResolvedName : "",
+                    Operations = operations
+                };
             }
 
             _stage = "finalização";
-            await ActAsync("finalize");
-            await WaitAsync("final-dialog", "final-dialog");
+            await WaitAsync("open-finalize", "final-dialog", maxAttempts: 40);
             await ActAsync("final-confirm");
             await WaitAsync("summary", "summary");
-            return new(true, _pagesChecked, request.OperationLabel + " confirmada pela ANTT para " +
-                request.ExpectedName + " — " + request.Document + ". Pedido finalizado.",
-                _lastCompleteSnapshot);
+            _orderCreated = false;
+            var message = $"Pedido finalizado pela ANTT com {completed.Length} alteração(ões) de cooperado confirmada(s)" +
+                (failed.Length == 0 ? "." : $" e {failed.Length} item(ns) com erro.") + " " +
+                string.Join(" ", operations.Select(item =>
+                    item.Succeeded
+                        ? item.Message
+                        : $"{item.Request.OperationLabel} não concluída para " +
+                          $"{CooperadoHistoryRow.FormatDocument(item.Request.Document)}: {item.Message}"));
+            return new(true, _pagesChecked, message,
+                _lastCompleteSnapshot)
+            {
+                ResolvedName = operations.Length == 1 ? operations[0].ResolvedName : "",
+                Operations = operations
+            };
         }
         catch (Exception ex)
         {
+            var operations = requests.Select(request =>
+            {
+                var key = CooperadoRequest.Digits(request.Document);
+                return results.TryGetValue(key, out var result)
+                    ? result
+                    : new CooperadoOperationResult(
+                        request,
+                        request.ExpectedName.Trim(),
+                        false,
+                        "O lote foi interrompido antes da conclusão deste item.");
+            }).ToArray();
             return new(false, _pagesChecked, SafeError.Message(ex) +
                 $" Etapa: {_stage}. Páginas verificadas: {_pagesChecked}." +
                 (_orderCreated ? " Um pedido foi criado; se não foi finalizado, confira-o antes de iniciar outro." : ""),
-                _lastCompleteSnapshot);
+                _lastCompleteSnapshot)
+            {
+                ResolvedName = operations.Length == 1 ? operations[0].ResolvedName : "",
+                Operations = operations,
+                OrderMayRemainOpen = _orderCreated
+            };
         }
+    }
+
+    private async Task<string> ApplyRequestAsync(
+        CooperadoRequest request,
+        bool allowAlreadyApplied)
+    {
+        selectRequest?.Invoke(request);
+        var requestedDocument = CooperadoRequest.Digits(request.Document);
+        var resolvedName = request.ExpectedName.Trim();
+        CooperadoPageState? match = null;
+        if (request.OperationType == OperationType.Exclude || allowAlreadyApplied)
+            match = await ScanAsync(request);
+        if (request.OperationType == OperationType.Exclude)
+        {
+            if (match?.Found != true)
+            {
+                if (allowAlreadyApplied)
+                {
+                    report($"O CPF/CNPJ {CooperadoHistoryRow.FormatDocument(request.Document)} já não consta na lista. " +
+                        "A exclusão da tentativa anterior foi considerada registrada.");
+                    return resolvedName;
+                }
+                throw new CooperadoBusinessException(
+                    $"Cooperado {requestedDocument} não encontrado após verificar {_pagesChecked} página(s), até o final comprovado da lista.");
+            }
+            _stage = "retorno à página do cooperado";
+            match = await GoToPageAsync(match.Page);
+            if (!match.Found)
+                throw new InvalidOperationException("O cooperado não foi reencontrado na página confirmada antes da exclusão.");
+            if (CooperadoRequest.Digits(match.Document) != requestedDocument)
+                throw new InvalidOperationException("O CPF/CNPJ do cooperado mudou antes da confirmação de exclusão.");
+            resolvedName = string.IsNullOrWhiteSpace(match.Name) ? resolvedName : match.Name.Trim();
+            ReportNameCheck(request, resolvedName);
+            _stage = "confirmação de exclusão";
+            await WaitAsync("open-delete", "delete-dialog", maxAttempts: 40);
+            await ActAsync("delete-confirm");
+            await WaitAsync("delete-success", "delete-success");
+            await WaitAsync("table", "table");
+            if ((await ScanAsync(request)).Found)
+                throw new InvalidOperationException("A ANTT não confirmou a retirada do cooperado da lista do pedido.");
+        }
+        else
+        {
+            if (match?.Found == true)
+            {
+                if (allowAlreadyApplied)
+                {
+                    resolvedName = string.IsNullOrWhiteSpace(match.Name) ? resolvedName : match.Name.Trim();
+                    ReportNameCheck(request, resolvedName);
+                    report($"O CPF/CNPJ {CooperadoHistoryRow.FormatDocument(request.Document)} já consta na lista. " +
+                        "A inclusão da tentativa anterior foi considerada registrada.");
+                    return resolvedName;
+                }
+                throw new CooperadoBusinessException("O CPF/CNPJ já consta na lista de cooperados: " + match.Details);
+            }
+            _stage = "inclusão do cooperado";
+            await WaitAsync("open-add", "add-dialog", maxAttempts: 40);
+            await ActAsync("fill");
+            var fields = await WaitAsync("fields", "fields");
+            if (CooperadoRequest.Digits(fields.Document) != requestedDocument)
+                throw new InvalidOperationException("O CPF/CNPJ retornado pela ANTT diverge do cooperado solicitado.");
+            resolvedName = string.IsNullOrWhiteSpace(fields.Name) ? resolvedName : fields.Name.Trim();
+            ReportNameCheck(request, resolvedName);
+            await ActAsync("save");
+            await WaitAsync("include-success", "include-success");
+            await WaitAsync("table", "table");
+            var savedMatch = await ScanAsync(request);
+            if (!savedMatch.Found)
+                throw new InvalidOperationException("A inclusão não foi confirmada na lista de cooperados do pedido.");
+            if (CooperadoRequest.Digits(savedMatch.Document) != requestedDocument)
+                throw new InvalidOperationException("A ANTT confirmou um CPF/CNPJ diferente do solicitado.");
+            resolvedName = string.IsNullOrWhiteSpace(savedMatch.Name) ? resolvedName : savedMatch.Name.Trim();
+        }
+        return resolvedName;
+    }
+
+    private void ReportNameCheck(CooperadoRequest request, string resolvedName)
+    {
+        report(CooperadoRequest.NamesAreSimilar(request.ExpectedName, resolvedName)
+            ? $"CPF/CNPJ confirmado pela ANTT. Nome compatível: {resolvedName}."
+            : $"CPF/CNPJ confirmado pela ANTT. Nome de referência: {request.ExpectedName}; " +
+              $"nome oficial retornado: {resolvedName}. O CPF/CNPJ permanece como identificador principal.");
+    }
+
+    private static string BuildSuccessMessage(CooperadoRequest request, string resolvedName)
+    {
+        var nameDetail = CooperadoRequest.NamesAreSimilar(request.ExpectedName, resolvedName)
+            ? ""
+            : $" Nome informado: {request.ExpectedName}; nome oficial confirmado pela ANTT: {resolvedName}.";
+        return request.OperationLabel + " confirmada para " + resolvedName + " — " +
+            CooperadoHistoryRow.FormatDocument(request.Document) + "." + nameDetail;
+    }
+
+    private async Task<bool> RecoverOrderScreenAsync()
+    {
+        _stage = "recuperação da tela do pedido";
+        try
+        {
+            await WaitAsync("recover", "table");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            report("A tela do pedido não pôde ser recuperada: " + SafeError.Message(ex));
+            return false;
+        }
+    }
+
+    private async Task CancelCurrentOrderAsync()
+    {
+        _stage = "cancelamento do pedido vazio";
+        await WaitAsync("open-cancel", "cancel-dialog", maxAttempts: 40);
+        await ActAsync("cancel-confirm");
+        await WaitAsync("cancelled", "cancelled");
+        _orderCreated = false;
     }
 
     public async Task<CooperadoWorkflowResult> ReadCatalogAsync()
@@ -119,23 +322,15 @@ public sealed class CooperadoWorkflowService(
         {
             RequireAccess();
             await WaitAsync("prepare", "ready");
-            if (!await confirm(
-                "Para ler todos os cooperados, a ANTT exige a abertura temporária de um pedido vazio de Alteração de Dados.\n\n" +
-                "O sistema percorrerá todas as páginas e cancelará esse pedido ao terminar. Deseja continuar?"))
-            {
-                return new(false, 0, "Atualização da base cancelada antes da criação do pedido.");
-            }
-
             _stage = "criação do pedido temporário de conferência";
             await ActAsync("create");
-            await WaitAsync("order", "order");
             _orderCreated = true;
+            await WaitAsync("order", "order");
             await ActAsync("tab");
             await ScanAsync(null);
 
             _stage = "cancelamento do pedido temporário";
-            await ActAsync("cancel");
-            await WaitAsync("cancel-dialog", "cancel-dialog");
+            await WaitAsync("open-cancel", "cancel-dialog", maxAttempts: 40);
             await ActAsync("cancel-confirm");
             await WaitAsync("cancelled", "cancelled");
             _orderCreated = false;
@@ -165,20 +360,25 @@ public sealed class CooperadoWorkflowService(
         _stage = request is null
             ? "leitura paginada de todos os cooperados"
             : "pesquisa paginada do cooperado";
-        await ActAsync("first");
-        var current = await WaitAsync("table", "table", value => value.Page == 1);
-        var visited = new HashSet<int>();
+        await WaitAsync("first", "first", maxAttempts: 80);
+        var current = await WaitAsync("table", "table");
         var signatures = new HashSet<string>(StringComparer.Ordinal);
         var catalog = new Dictionary<string, CooperadoCatalogEntry>(StringComparer.Ordinal);
         CooperadoPageState? match = null;
         for (var index = 0; index < MaximumPages; index++)
         {
             RequireAccess();
-            if (!visited.Add(current.Page) || !signatures.Add(current.Signature))
-                throw new InvalidOperationException("A paginação repetiu uma página ou seu conteúdo. Busca interrompida para evitar um ciclo.");
+            var pageNumber = index + 1;
+            var pageState = current with
+            {
+                Page = pageNumber,
+                TotalPages = current.CanNext ? 0 : pageNumber
+            };
+            if (!signatures.Add(pageState.Signature))
+                throw new InvalidOperationException("A paginação repetiu seu conteúdo. Busca interrompida para evitar um ciclo.");
             _pagesChecked++;
-            report($"Conferindo cooperados: página {current.Page} de {current.TotalPages}.");
-            foreach (var item in current.Items)
+            report($"Conferindo cooperados: página {pageNumber}.");
+            foreach (var item in pageState.Items)
             {
                 var key = CooperadoRequest.Digits(item.Document);
                 if (key.Length is not (11 or 14))
@@ -194,11 +394,11 @@ public sealed class CooperadoWorkflowService(
 
                 catalog[key] = item with { Document = key };
             }
-            if (request is not null && current.Found)
+            if (request is not null && pageState.Found)
             {
-                match ??= current;
+                match ??= pageState;
             }
-            if (current.Page == current.TotalPages && !current.CanNext)
+            if (!pageState.CanNext)
             {
                 if (catalog.Count == 0)
                 {
@@ -210,13 +410,7 @@ public sealed class CooperadoWorkflowService(
                     .OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
                     .ThenBy(item => item.Document, StringComparer.Ordinal)
                     .ToArray();
-                if (request is not null && match is not null && !SameName(match.Name, request.ExpectedName))
-                {
-                    throw new InvalidOperationException(
-                        "O CPF/CNPJ foi localizado, mas o nome diverge. Dados ANTT: " + match.Details);
-                }
-
-                return match ?? current with
+                return match ?? pageState with
                 {
                     Found = false,
                     Name = "",
@@ -226,20 +420,37 @@ public sealed class CooperadoWorkflowService(
                     Items = _lastCompleteSnapshot
                 };
             }
-            if (!current.CanNext || current.Page >= current.TotalPages)
-                throw new InvalidOperationException("A ANTT apresentou uma paginação inconsistente; não foi possível comprovar o final.");
-            var previous = current;
+            var previousSignature = pageState.Signature;
             await ActAsync("next");
             current = await WaitAsync("table", "table",
-                value => value.Page == previous.Page + 1 && value.Signature != previous.Signature);
+                value => value.Signature != previousSignature);
         }
         throw new InvalidOperationException($"Limite de {MaximumPages} páginas atingido sem comprovar o final da lista.");
     }
-    private static bool SameName(string first, string second) => NormalizeName(first) == NormalizeName(second);
-    private static string NormalizeName(string value) =>
-        string.Concat(value.Normalize(System.Text.NormalizationForm.FormD)
-            .Where(char.IsLetterOrDigit)).ToUpperInvariant();
 
+    private async Task<CooperadoPageState> GoToPageAsync(int targetPage)
+    {
+        if (targetPage < 1 || targetPage > MaximumPages)
+            throw new InvalidOperationException("A página confirmada do cooperado é inválida.");
+
+        await WaitAsync("first", "first", maxAttempts: 80);
+        var current = await WaitAsync("table", "table");
+        for (var pageNumber = 1; pageNumber < targetPage; pageNumber++)
+        {
+            if (!current.CanNext)
+                throw new InvalidOperationException("A página confirmada do cooperado não está mais disponível.");
+            var previousSignature = current.Signature;
+            await ActAsync("next");
+            current = await WaitAsync("table", "table",
+                value => value.Signature != previousSignature);
+        }
+
+        return current with
+        {
+            Page = targetPage,
+            TotalPages = current.CanNext ? 0 : targetPage
+        };
+    }
     private void RequireAccess()
     {
         if (!authorized()) throw new UnauthorizedAccessException(
@@ -261,10 +472,10 @@ public sealed class CooperadoWorkflowService(
         await _pause();
     }
     private async Task<CooperadoPageState> WaitAsync(string action, string expected,
-        Func<CooperadoPageState, bool>? condition = null)
+        Func<CooperadoPageState, bool>? condition = null, int maxAttempts = 120)
     {
         CooperadoPageState? stable = null;
-        for (var attempt = 0; attempt < 120; attempt++)
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             var value = await ReadAsync(action);
             if (value.State == expected && (condition?.Invoke(value) ?? true))
@@ -275,7 +486,7 @@ public sealed class CooperadoWorkflowService(
             else stable = null;
             await _pause();
         }
-        throw new TimeoutException("A ANTT não confirmou a etapa " + action + " dentro de 60 segundos.");
+        throw new TimeoutException("A ANTT não confirmou a etapa " + action + " no tempo esperado.");
     }
 
     private static bool SameStableState(CooperadoPageState first, CooperadoPageState second) =>
@@ -286,4 +497,6 @@ public sealed class CooperadoWorkflowService(
         first.Found == second.Found &&
         first.Details == second.Details &&
         first.Document == second.Document && first.Name == second.Name && first.BirthDate == second.BirthDate;
+
+    private sealed class CooperadoBusinessException(string message) : InvalidOperationException(message);
 }

@@ -14,7 +14,10 @@ public sealed class GmailSmtpEmailService
         string? attachmentPath,
         RntrcFleetAuditResult? fleetAudit = null,
         bool sendWithoutAttachment = false,
-        string? attachmentWarning = null)
+        string? attachmentWarning = null,
+        string? anttSummary = null,
+        IReadOnlyList<string>? additionalAttachmentPaths = null,
+        string? subject = null)
     {
         if (recipients.Count == 0)
         {
@@ -31,12 +34,15 @@ public sealed class GmailSmtpEmailService
             using var message = new MailMessage
             {
                 From = new MailAddress(credentials.Email, "Coopertral RNTRC Digital"),
-                Subject = OutlookEmailService.BuildSubject(vehicleResults),
+                Subject = string.IsNullOrWhiteSpace(subject)
+                    ? OutlookEmailService.BuildSubject(vehicleResults)
+                    : subject,
                 Body = OutlookEmailService.BuildHtmlBody(
                     vehicleResults,
                     fleetAudit,
                     attachmentIncluded: !sendWithoutAttachment,
-                    attachmentWarning: attachmentWarning),
+                    attachmentWarning: attachmentWarning,
+                    anttSummary: anttSummary),
                 IsBodyHtml = true
             };
             foreach (var recipient in recipients)
@@ -47,6 +53,10 @@ public sealed class GmailSmtpEmailService
             if (!sendWithoutAttachment)
             {
                 message.Attachments.Add(new Attachment(attachmentPath!));
+            }
+            foreach (var additionalPath in additionalAttachmentPaths ?? [])
+            {
+                if (File.Exists(additionalPath)) message.Attachments.Add(new Attachment(additionalPath));
             }
             using var smtp = new SmtpClient("smtp.gmail.com", 587)
             {

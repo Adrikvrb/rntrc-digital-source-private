@@ -23,7 +23,8 @@ public sealed record RntrcFleetAuditResult(
     int PreviousVehicleCount,
     IReadOnlyList<RntrcFleetVehicle> UnexpectedRemovals,
     IReadOnlyList<RntrcFleetVehicle> ExpectedRemovals,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    string? ComparisonCoverageWarning = null);
 public sealed record RntrcBatchRequest(IReadOnlyList<RntrcVehicleOperation> Vehicles);
 public sealed record RntrcBatchResult(IReadOnlyList<RntrcVehicleOperation> Vehicles, bool Completed);
 public sealed record WorkflowProgress(int Step, int Percent, string Message);

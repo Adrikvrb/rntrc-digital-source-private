@@ -4,6 +4,24 @@ public sealed record CooperadoRequest(string Document, string ExpectedName, Oper
 {
     public string OperationLabel => OperationType == OperationType.Include ? "Inclusão de cooperado" : "Exclusão de cooperado";
     public static string Digits(string value) => new(value.Where(char.IsDigit).ToArray());
+    public static bool NamesAreSimilar(string expected, string actual)
+    {
+        static string[] Tokens(string value) => new string(value.Normalize(System.Text.NormalizationForm.FormD)
+                .Where(character => System.Globalization.CharUnicodeInfo.GetUnicodeCategory(character) !=
+                                    System.Globalization.UnicodeCategory.NonSpacingMark)
+                .Select(character => char.IsLetterOrDigit(character) ? char.ToUpperInvariant(character) : ' ')
+                .ToArray())
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(token => token.Length > 1)
+            .ToArray();
+        var expectedTokens = Tokens(expected);
+        var actualTokens = Tokens(actual);
+        if (expectedTokens.Length == 0 || actualTokens.Length == 0) return false;
+        var common = expectedTokens.Count(token => actualTokens.Contains(token, StringComparer.Ordinal));
+        var shorter = Math.Min(expectedTokens.Length, actualTokens.Length);
+        var required = shorter == 1 ? 1 : Math.Max(2, (int)Math.Ceiling(shorter * 0.6));
+        return common >= required;
+    }
     public static bool IsValidDocument(string value)
     {
         var digits = Digits(value);
