@@ -237,7 +237,9 @@ public sealed class EmailDeliveryService
         bool allowExplicitResubmission = false)
     {
         if (request.Confirmed)
-            return new(true, !request.SendWithoutAttachment, "Envio já confirmado. Nenhum novo e-mail foi criado.");
+            return new(true, !request.SendWithoutAttachment,
+                "Envio já confirmado. Nenhum novo e-mail foi criado.");
+
         try
         {
             if (!request.SendWithoutAttachment)
@@ -249,60 +251,83 @@ public sealed class EmailDeliveryService
                 request.AttachmentPath = "";
                 request.AttachmentSha256 = "";
             }
+
             if (request.Recipients.Length == 0)
-                throw new OutlookDeliveryException(OutlookFailureKind.InvalidRecipient, "Nenhum destinatário foi configurado para o extrato.");
+                throw new OutlookDeliveryException(
+                    OutlookFailureKind.InvalidRecipient,
+                    "Nenhum destinatário foi configurado para o extrato.");
+
             _store.Save(request); // Persistir antes de qualquer efeito no Outlook.
         }
-        catch (Exception ex) { return Fail(request, ex); }
+        catch (Exception ex)
+        {
+            return Fail(request, ex);
+        }
 
         Exception? lastError = null;
-        for (var attempt = 1; attempt <= 5; attempt++)
+        const int maximumAttempts = 5;
+
+        for (var attempt = 1; attempt <= maximumAttempts; attempt++)
         {
             var submissionCallInProgress = false;
             try
             {
                 using var session = _openSession();
-                var observation = session.Inspect(request); // Consulta obrigatória antes de cada tentativa.
-                if (observation.State == MailDeliveryState.Sent) return Confirm(request);
+                var observation = session.Inspect(request);
+
+                if (observation.State == MailDeliveryState.Sent)
+                    return Confirm(request);
+
+                // Se o Outlook já aceitou a mensagem, nunca a submeta novamente.
+                // Apenas peça Enviar/Receber e aguarde a confirmação em Enviados.
                 if (observation.State == MailDeliveryState.Queued)
                 {
-                    if (allowExplicitResubmission)
+                    try
                     {
                         session.RequestSynchronization();
-                        for (var check = 0; check < 8; check++)
-                        {
-                            _delay(TimeSpan.FromSeconds(1));
-                            observation = session.Inspect(request);
-                            if (observation.State == MailDeliveryState.Sent) return Confirm(request);
-                        }
                     }
-                    return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
-                        "O Outlook mantém este e-mail na Caixa de Saída. Nenhuma nova cópia foi criada; o sistema continuará verificando os Itens Enviados."));
+                    catch (OutlookDeliveryException ex)
+                        when (ex.Kind == OutlookFailureKind.Temporary)
+                    {
+                        // Pode estar inicializando; a inspeção abaixo é suficiente.
+                    }
+
+                    for (var check = 0; check < 12; check++)
+                    {
+                        _delay(TimeSpan.FromSeconds(1));
+                        observation = session.Inspect(request);
+                        if (observation.State == MailDeliveryState.Sent)
+                            return Confirm(request);
+                    }
+
+                    return Fail(request, new OutlookDeliveryException(
+                        OutlookFailureKind.Uncertain,
+                        "O Outlook mantém este e-mail na Caixa de Saída. Nenhuma nova cópia foi criada; " +
+                        "o sistema continuará verificando os Itens Enviados."));
                 }
-                // Se a mensagem continua em Rascunhos, o Outlook comprovadamente
-                // ainda não a submeteu. Isso acontece principalmente quando o Outlook
-                // estava fechado e precisou inicializar durante a primeira tentativa.
-                //
-                // Nesse caso é seguro reutilizar o MESMO rascunho e chamar Send novamente,
-                // sem risco de criar uma segunda mensagem.
-                if (observation.State == MailDeliveryState.Draft &&
-                    request.SubmissionStarted)
+
+                // Draft + SubmissionStarted significa que a mensagem foi preservada, mas o Outlook
+                // comprovadamente ainda não a submeteu (Submitted == false). Nesse caso é seguro
+                // reutilizar o MESMO rascunho, sem criar uma segunda mensagem.
+                if (observation.State == MailDeliveryState.Draft && request.SubmissionStarted)
                 {
                     request.SubmissionStarted = false;
                     request.RecoveryDraftPrepared = true;
                     request.LastError = "";
                     request.FailureKind = OutlookFailureKind.None;
-
                     _store.Save(request);
                 }
+
                 if (request.SubmissionStarted && !allowExplicitResubmission)
-                    return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
+                {
+                    return Fail(request, new OutlookDeliveryException(
+                        OutlookFailureKind.Uncertain,
                         "Uma tentativa já foi entregue ao Outlook, mas não foi localizada em Itens Enviados. " +
                         "A aceitação é incerta; o reenvio foi bloqueado para evitar duplicidade. " + request.LastError));
+                }
+
                 if (request.SubmissionStarted)
                 {
-                    // O clique explícito em tentar novamente autoriza uma nova submissão somente
-                    // depois de a inspeção acima comprovar que o lote não está em Enviados nem na Caixa de Saída.
                     request.SubmissionStarted = false;
                     request.LastError = "";
                     request.FailureKind = OutlookFailureKind.None;
@@ -314,11 +339,12 @@ public sealed class EmailDeliveryService
                 {
                     request.SubmissionStarted = true;
                     request.RecoveryDraftPrepared = false;
-                    _store.Save(request); // Inclui falha/encerramento imediatamente após mail.Send().
+                    _store.Save(request);
                 });
                 submissionCallInProgress = false;
-                // Principalmente quando o Outlook acabou de ser iniciado pelo sistema,
-                // força o processamento da Caixa de Saída.
+
+                // Quando o Outlook estava fechado, o COM pode ter acabado de iniciá-lo.
+                // Pedir Enviar/Receber acelera a saída da mensagem sem criar outra cópia.
                 try
                 {
                     session.RequestSynchronization();
@@ -326,62 +352,109 @@ public sealed class EmailDeliveryService
                 catch (OutlookDeliveryException ex)
                     when (ex.Kind == OutlookFailureKind.Temporary)
                 {
-                    // O Outlook pode ainda estar inicializando.
-                    // Não tratamos isso como falha do envio; a situação será verificada abaixo.
+                    // O Outlook ainda pode estar inicializando; continue conferindo o estado.
                 }
+
                 for (var check = 0; check < 12; check++)
                 {
                     _delay(TimeSpan.FromSeconds(1));
-                    if (observation.State == MailDeliveryState.Draft)
+                    observation = session.Inspect(request);
+                    if (observation.State == MailDeliveryState.Sent)
+                        return Confirm(request);
+
+                    // Se já foi para a Caixa de Saída, não reenvie. Continue aguardando.
+                    if (observation.State == MailDeliveryState.Queued)
                     {
-                        // O Outlook ainda não submeteu a mensagem.
-                        // Como ela continua sendo um rascunho não submetido,
-                        // podemos reutilizar a mesma mensagem na próxima tentativa.
-                        request.SubmissionStarted = false;
-                        request.RecoveryDraftPrepared = true;
-                        request.LastError =
-                            "O Outlook ainda estava inicializando e manteve temporariamente " +
-                            "a mensagem em Rascunhos.";
-
-                        request.FailureKind = OutlookFailureKind.Temporary;
-
-                        _store.Save(request);
-
-                        if (attempt < 5)
+                        if (check == 5)
                         {
-                            _delay(TimeSpan.FromSeconds(2));
-                            continue;
+                            try
+                            {
+                                session.RequestSynchronization();
+                            }
+                            catch (OutlookDeliveryException ex)
+                                when (ex.Kind == OutlookFailureKind.Temporary)
+                            {
+                                // A próxima inspeção decidirá o estado.
+                            }
                         }
+                        continue;
+                    }
 
-                        return PreserveDraftForRetry(request, session, observation);
+                    // Se continua em Draft, dê alguns segundos para a inicialização do Outlook
+                    // antes de decidir repetir a submissão.
+                    if (observation.State == MailDeliveryState.Draft && check < 3)
+                    {
+                        continue;
                     }
                 }
+
                 if (observation.State == MailDeliveryState.Draft)
+                {
+                    request.SubmissionStarted = false;
+                    request.RecoveryDraftPrepared = true;
+                    request.LastError =
+                        "O Outlook ainda estava inicializando e manteve temporariamente a mensagem em Rascunhos.";
+                    request.FailureKind = OutlookFailureKind.Temporary;
+                    _store.Save(request);
+
+                    if (attempt < maximumAttempts)
+                    {
+                        _delay(TimeSpan.FromSeconds(2));
+                        continue; // próxima tentativa EXTERNA: reutiliza o mesmo rascunho
+                    }
+
                     return PreserveDraftForRetry(request, session, observation);
-                return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
-                    "O Outlook recebeu o comando de envio, mas não confirmou este e-mail em Itens Enviados. " +
-                    "O PDF está preservado. Use Tentar enviar o e-mail novamente para verificar a confirmação."));
+                }
+
+                if (observation.State == MailDeliveryState.Queued)
+                {
+                    return Fail(request, new OutlookDeliveryException(
+                        OutlookFailureKind.Uncertain,
+                        "O Outlook recebeu o comando e mantém este e-mail na Caixa de Saída. " +
+                        "Nenhuma nova cópia foi criada; aguarde a confirmação em Itens Enviados."));
+                }
+
+                return Fail(request, new OutlookDeliveryException(
+                    OutlookFailureKind.Uncertain,
+                    "O Outlook recebeu o comando de envio, mas ainda não confirmou este e-mail em Itens Enviados. " +
+                    "O PDF foi preservado para evitar perda ou envio duplicado."));
             }
             catch (Exception ex)
             {
                 lastError = ex;
                 request.LastError = SafeError.Message(ex);
+
                 // Apenas RPC rejeitado/ocupado garante que o comando não foi aceito.
-                if (submissionCallInProgress && request.SubmissionStarted && IsRejectedCall(ex)) request.SubmissionStarted = false;
+                if (submissionCallInProgress && request.SubmissionStarted && IsRejectedCall(ex))
+                    request.SubmissionStarted = false;
+
                 request.FailureKind = Classify(ex);
                 _store.Save(request);
-                if (request.FailureKind != OutlookFailureKind.Temporary || attempt == 5) break;
+
+                if (request.FailureKind != OutlookFailureKind.Temporary || attempt == maximumAttempts)
+                    break;
+
                 _delay(TimeSpan.FromMilliseconds(750 * attempt));
             }
         }
-        // Mesmo depois de erro definitivo ou na última tentativa, conferir a possível aceitação.
+
+        // Mesmo depois de erro definitivo ou na última tentativa, confira a possível aceitação.
         if (request.SubmissionStarted)
         {
             try
             {
                 using var session = _openSession();
                 var observation = session.Inspect(request);
-                if (observation.State == MailDeliveryState.Sent) return Confirm(request);
+                if (observation.State == MailDeliveryState.Sent)
+                    return Confirm(request);
+
+                if (observation.State == MailDeliveryState.Queued)
+                {
+                    return Fail(request, new OutlookDeliveryException(
+                        OutlookFailureKind.Uncertain,
+                        "O Outlook ainda mantém este e-mail na Caixa de Saída. Nenhuma nova cópia foi criada."));
+                }
+
                 if (observation.State == MailDeliveryState.Draft)
                     return PreserveDraftForRetry(request, session, observation);
             }
@@ -389,10 +462,14 @@ public sealed class EmailDeliveryService
             {
                 request.LastError += " Consulta de Itens Enviados: " + SafeError.Message(checkError);
             }
-            return Fail(request, new OutlookDeliveryException(OutlookFailureKind.Uncertain,
+
+            return Fail(request, new OutlookDeliveryException(
+                OutlookFailureKind.Uncertain,
                 "O envio não pôde ser confirmado. " + request.LastError));
         }
-        return Fail(request, lastError ?? new InvalidOperationException("Falha de envio sem detalhe retornado pelo Outlook."));
+
+        return Fail(request,
+            lastError ?? new InvalidOperationException("Falha de envio sem detalhe retornado pelo Outlook."));
     }
 
     private OutlookSendResult Confirm(EmailDeliveryRequest request)
