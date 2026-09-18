@@ -12,8 +12,18 @@ namespace RNTRCDigital
     /// </summary>
     public partial class App : Application
     {
-        private const string SingleInstanceMutexName = @"Local\Coopertral.RNTRCDigital.SingleInstance";
-        private const string ActivationPipeName = "Coopertral.RNTRCDigital.Activation";
+        #if DEBUG
+                private const string SingleInstanceMutexName =
+                    @"Local\Coopertral.RNTRCDigital.SingleInstance.Debug";
+                private const string ActivationPipeName =
+                    "Coopertral.RNTRCDigital.Activation.Debug";
+        #else
+        private const string SingleInstanceMutexName =
+            @"Local\Coopertral.RNTRCDigital.SingleInstance";
+        private const string ActivationPipeName =
+            "Coopertral.RNTRCDigital.Activation";
+        #endif        
+        
         private Mutex? _singleInstanceMutex;
         private CancellationTokenSource? _activationListenerCancellation;
         private bool _ownsSingleInstanceMutex;
@@ -53,6 +63,38 @@ namespace RNTRCDigital
             }
 
             IsShuttingDown = true;
+
+            // Para de aceitar comandos de ativação de outra instância.
+            try
+            {
+                _activationListenerCancellation?.Cancel();
+            }
+            catch
+            {
+                // O encerramento deve continuar mesmo se o listener já tiver parado.
+            }
+
+            // Fecha explicitamente todas as janelas, inclusive WebView2 ocultos.
+            foreach (var window in Windows.OfType<Window>().ToArray())
+            {
+                try
+                {
+                    window.Close();
+                }
+                catch
+                {
+                    // Uma janela com problema não pode impedir o encerramento geral.
+                }
+            }
+
+            // Segurança: o encerramento normal deve acontecer primeiro.
+            // Se algo mantiver o processo preso, encerra definitivamente após 8 segundos.
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(8));
+                Environment.Exit(0);
+            });
+
             Shutdown();
         }
 

@@ -499,7 +499,7 @@ public partial class MainWindow : Window
             _portalHadError = false;
             var portalWindow = new RntrcPortalWindow(
                 vehicles,
-                hideAutomationWindow: true,
+                hideAutomationWindow: !_isAdministrator,
                 allowGmailBrowserFallback: _isAdministrator,
                 authenticatedGovUserName: _authenticatedGovUserName)
             {
@@ -612,7 +612,7 @@ public partial class MainWindow : Window
 
         var portalWindow = new RntrcPortalWindow(
             extractOnlyMode: true,
-            hideAutomationWindow: true,
+            hideAutomationWindow: !_isAdministrator,
             allowGmailBrowserFallback: _isAdministrator)
         {
             Owner = this
@@ -747,7 +747,7 @@ public partial class MainWindow : Window
 
         var portalWindow = new RntrcPortalWindow(
             cancelOpenOrderMode: true,
-            hideAutomationWindow: true,
+            hideAutomationWindow: !_isAdministrator,
             authenticatedGovUserName: _authenticatedGovUserName)
         {
             Owner = this

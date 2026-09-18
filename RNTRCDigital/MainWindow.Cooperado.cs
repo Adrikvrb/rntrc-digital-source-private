@@ -63,7 +63,7 @@ public partial class MainWindow
         {
             portalWindow = new RntrcPortalWindow(
                 cooperadoCatalogMode: true, allowCooperadoOperation: true,
-                hideAutomationWindow: true,
+                hideAutomationWindow: !_isAdministrator,
                 authenticatedGovUserName: _authenticatedGovUserName,
                 authorizedCooperadoSession: _govSessionWindow) { Owner = this };
             portalWindow.ProcessingStatusChanged += CooperadoPortal_ProcessingStatusChanged;
@@ -106,7 +106,7 @@ public partial class MainWindow
         {
             portalWindow = new RntrcPortalWindow(
                 cooperadoRequests: requests, allowCooperadoOperation: true,
-                hideAutomationWindow: true,
+                hideAutomationWindow: !_isAdministrator,
                 allowGmailBrowserFallback: _isAdministrator,
                 authenticatedGovUserName: _authenticatedGovUserName,
                 authorizedCooperadoSession: _govSessionWindow) { Owner = this };
@@ -165,7 +165,7 @@ public partial class MainWindow
     {
         var cancellationWindow = new RntrcPortalWindow(
             cancelOpenOrderMode: true,
-            hideAutomationWindow: true,
+            hideAutomationWindow: !_isAdministrator,
             authenticatedGovUserName: _authenticatedGovUserName)
         {
             Owner = this

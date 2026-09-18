@@ -11,7 +11,7 @@
     <AssemblyName>Coopertral.RNTRCDigital</AssemblyName>
     <RootNamespace>RNTRCDigital</RootNamespace>
     <StartupObject>RNTRCDigital.Program</StartupObject>
-    <Version>1.0.89</Version>
+    <Version>1.0.92</Version>
   </PropertyGroup>
 
   <ItemGroup>
