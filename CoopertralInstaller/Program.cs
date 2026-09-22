@@ -8,6 +8,11 @@ namespace CoopertralInstaller;
 
 internal static class Program
 {
+#if REINSTALL_PACKAGE
+    private static readonly bool DedicatedReinstaller = true;
+#else
+    private static readonly bool DedicatedReinstaller = false;
+#endif
     private const string RepairArgument = "--repair";
     private const string WaitPidArgument = "--wait-pid";
     private const string OneDriveDownloadAddress = "https://go.microsoft.com/fwlink/?linkid=2324845";
@@ -25,7 +30,7 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         var bootstrapLogPath = CreateBootstrapLogPath();
-        var repairMode = args.Any(argument =>
+        var repairMode = DedicatedReinstaller || args.Any(argument =>
             string.Equals(argument, RepairArgument, StringComparison.OrdinalIgnoreCase));
         var callerProcessId = ReadProcessIdArgument(args);
         string? oneDriveExecutableToRestart = null;
@@ -35,6 +40,25 @@ internal static class Program
 
         try
         {
+            if (DedicatedReinstaller)
+            {
+                var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "atual";
+                var answer = MessageBoxW(
+                    IntPtr.Zero,
+                    $"Reinstalar o Coopertral RNTRC Digital (versão {version})?\n\n" +
+                    "O programa e o OneDrive serão fechados temporariamente. " +
+                    "A instalação anterior será substituída. " +
+                    "Os arquivos do OneDrive e os dados compartilhados serão preservados.\n\n" +
+                    "Deseja continuar?",
+                    "Reinstalação Coopertral RNTRC",
+                    MbYesNo | MbIconInformation);
+                if (answer != IdYes)
+                {
+                    WriteLog(bootstrapLogPath, "Reinstalação cancelada antes de alterar arquivos.");
+                    return 0;
+                }
+            }
+
             if (repairMode)
             {
                 await WaitForCallerExitAsync(callerProcessId, bootstrapLogPath);
@@ -97,9 +121,9 @@ internal static class Program
             {
                 MessageBoxW(
                     IntPtr.Zero,
-                    "O Coopertral RNTRC Digital foi reparado e reinstalado com sucesso.\n\n" +
+                    "O Coopertral RNTRC Digital foi reinstalado com sucesso.\n\n" +
                     "O OneDrive e os dados compartilhados foram preservados. Abra o programa normalmente.",
-                    "Reparo concluído",
+                    DedicatedReinstaller ? "Reinstalação concluída" : "Reparo concluído",
                     MbOk | MbIconInformation);
             }
             return 0;

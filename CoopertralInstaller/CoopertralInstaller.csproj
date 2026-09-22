@@ -18,6 +18,12 @@
     <Copyright>Coopertral</Copyright>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(ReinstallPackage)' == 'true'">
+    <AssemblyName>Reinstalar-Coopertral-RNTRC</AssemblyName>
+    <Description>Reinstalador do sistema Coopertral RNTRC Digital</Description>
+    <DefineConstants>$(DefineConstants);REINSTALL_PACKAGE</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup Condition="'$(EmbeddedAppSetup)' != ''">
     <EmbeddedResource Include="$(EmbeddedAppSetup)" LogicalName="CoopertralAppSetup.exe" />
   </ItemGroup>
