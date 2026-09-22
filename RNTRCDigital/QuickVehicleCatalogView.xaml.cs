@@ -19,6 +19,8 @@ public partial class QuickVehicleCatalogView : UserControl
     private readonly QuickVehicleCatalogService _catalogService;
     private string _currentGovUserName = string.Empty;
     private bool _isRefreshing;
+    private bool _isEditing;
+    private bool _anttBasePresentation;
 
     public QuickVehicleCatalogView()
     {
@@ -31,6 +33,21 @@ public partial class QuickVehicleCatalogView : UserControl
     }
 
     internal event EventHandler<QuickVehicleUseRequestedEventArgs>? UseRequested;
+
+    internal void UseAnttBasePresentation()
+    {
+        _anttBasePresentation = true;
+        CatalogTitleText.Text = "Placas vinculadas à ANTT";
+        CatalogDescriptionText.Text =
+            "Última fotografia confirmada pelo extrato da ANTT. O cadastro rápido de placas é uma lista salva à parte; uma nova emissão atualiza esta base.";
+        ListTitleText.Text = "Veículos no último extrato";
+        ListDescriptionText.Text = "A data de cada item indica a emissão do extrato utilizado.";
+        NewEntryButton.Visibility = Visibility.Collapsed;
+        SaveButton.Visibility = Visibility.Collapsed;
+        DeactivateButton.Visibility = Visibility.Collapsed;
+        PlateTextBox.IsReadOnly = true;
+        RenavamTextBox.IsReadOnly = true;
+    }
 
     internal void SetCurrentGovUser(string? govUserName)
     {
@@ -56,13 +73,18 @@ public partial class QuickVehicleCatalogView : UserControl
         }
 
         _isRefreshing = true;
+        UpdateActivityIndicator();
         RefreshButton.IsEnabled = false;
         var selectedPlate = (VehicleList.SelectedItem as QuickVehicleCatalogEntry)?.Plate;
         StatusText.Foreground = (Brush)FindResource("MutedText");
-        StatusText.Text = "Lendo extrato, histórico e cadastro compartilhado...";
+        StatusText.Text = _anttBasePresentation
+            ? "Lendo a última fotografia confirmada pelo extrato da ANTT..."
+            : "Lendo inclusões confirmadas, histórico e cadastro compartilhado...";
         try
         {
-            var entries = await _catalogService.LoadAsync();
+            var entries = _anttBasePresentation
+                ? await _catalogService.LoadAnttBaseAsync()
+                : await _catalogService.LoadAsync();
             _entries.Clear();
             foreach (var entry in entries)
             {
@@ -72,7 +94,11 @@ public partial class QuickVehicleCatalogView : UserControl
             _catalogView.Refresh();
             SelectEntry(selectedPlate);
             UpdateSummary();
-            StatusText.Text = $"Cadastro atualizado às {DateTime.Now:HH:mm:ss}.";
+            StatusText.Text = _anttBasePresentation
+                ? entries.Count == 0
+                    ? "Nenhum extrato confirmado está salvo para formar esta base."
+                    : $"Base do último extrato consultada às {DateTime.Now:HH:mm:ss}."
+                : $"Cadastro rápido atualizado às {DateTime.Now:HH:mm:ss}.";
             StatusText.Foreground = (Brush)FindResource("SuccessBrush");
         }
         catch (Exception ex)
@@ -82,6 +108,7 @@ public partial class QuickVehicleCatalogView : UserControl
         finally
         {
             _isRefreshing = false;
+            UpdateActivityIndicator();
             RefreshButton.IsEnabled = true;
             UpdateEditorState();
         }
@@ -270,20 +297,27 @@ public partial class QuickVehicleCatalogView : UserControl
     private void UpdateEditorState()
     {
         var hasSelection = VehicleList.SelectedItem is QuickVehicleCatalogEntry;
-        DeactivateButton.IsEnabled = hasSelection && !_isRefreshing;
-        SaveButton.IsEnabled = !_isRefreshing;
+        DeactivateButton.IsEnabled = hasSelection && !_isRefreshing && !_anttBasePresentation;
+        SaveButton.IsEnabled = !_isRefreshing && !_anttBasePresentation;
         UseInclusionButton.IsEnabled = !_isRefreshing;
         UseExclusionButton.IsEnabled = !_isRefreshing;
     }
 
     private void SetEditorBusy(bool busy)
     {
-        SaveButton.IsEnabled = !busy;
-        DeactivateButton.IsEnabled = !busy && VehicleList.SelectedItem is QuickVehicleCatalogEntry;
+        _isEditing = busy;
+        UpdateActivityIndicator();
+        SaveButton.IsEnabled = !busy && !_anttBasePresentation;
+        DeactivateButton.IsEnabled = !busy && !_anttBasePresentation &&
+            VehicleList.SelectedItem is QuickVehicleCatalogEntry;
         UseInclusionButton.IsEnabled = !busy;
         UseExclusionButton.IsEnabled = !busy;
         RefreshButton.IsEnabled = !busy && !_isRefreshing;
     }
+
+    private void UpdateActivityIndicator() =>
+        CatalogActivityBar.Visibility = _isRefreshing || _isEditing
+            ? Visibility.Visible : Visibility.Collapsed;
 
     private void ShowError(string message)
     {

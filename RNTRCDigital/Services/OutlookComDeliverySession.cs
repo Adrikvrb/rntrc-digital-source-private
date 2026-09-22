@@ -179,7 +179,8 @@ internal sealed class OutlookComDeliverySession : IOutlookDeliverySession
                 request.FleetAudit,
                 attachmentIncluded: !request.SendWithoutAttachment,
                 attachmentWarning: request.AttachmentWarning,
-                anttSummary: request.AnttSummary);
+                anttSummary: request.AnttSummary,
+                cooperadoResults: request.CooperadoResults);
             mail.DeleteAfterSubmit = false;
             mail.SaveSentMessageFolder = _sent!;
             attachments = mail.Attachments;

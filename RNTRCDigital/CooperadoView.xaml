@@ -30,21 +30,37 @@
             <Setter Property="Padding" Value="9,5" />
             <Setter Property="FontSize" Value="12" />
         </Style>
+        <Style x:Key="CooperadoStepDotStyle" TargetType="Border">
+            <Setter Property="Width" Value="22" />
+            <Setter Property="Height" Value="22" />
+            <Setter Property="CornerRadius" Value="11" />
+            <Setter Property="Background" Value="#ECEDE8" />
+            <Setter Property="BorderBrush" Value="#D9DAD5" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Margin" Value="0,0,10,0" />
+        </Style>
     </UserControl.Resources>
     <Grid>
         <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
-        <Grid Margin="0,0,0,16">
+        <Grid>
             <StackPanel>
-                <TextBlock x:Name="ViewTitleText" Text="Inclusão/exclusão de cooperado" FontSize="23" FontWeight="Bold" />
+                <TextBlock x:Name="ViewTitleText" Visibility="Collapsed" Text="Inclusão/exclusão de cooperado" FontSize="23" FontWeight="Bold" />
                 <TextBlock x:Name="ViewDescriptionText" Text="Prepare alterações de cooperados e confira a base vinculada à ANTT."
-                           FontSize="12" Margin="0,4,0,0" Foreground="{StaticResource MutedText}" TextWrapping="Wrap" />
+                           Visibility="Collapsed" FontSize="12" Margin="0,4,0,0" Foreground="{StaticResource MutedText}" TextWrapping="Wrap" />
+                <StackPanel x:Name="ViewActivityArea" Visibility="Collapsed" Margin="0,0,0,10">
+                    <TextBlock x:Name="ViewActivityText" FontSize="10" Foreground="{StaticResource MutedText}"
+                               Text="Aguarde, atualizando dados..." />
+                    <ProgressBar Height="4" Margin="0,5,0,0" IsIndeterminate="True"
+                                 Foreground="{StaticResource BrandYellow}" Background="#ECEDE8"
+                                 BorderThickness="0" />
+                </StackPanel>
             </StackPanel>
         </Grid>
         <Grid x:Name="WorkspaceGrid" Grid.Row="1">
-            <Grid.ColumnDefinitions><ColumnDefinition x:Name="RequestColumn" Width="1.22*" /><ColumnDefinition x:Name="WorkspaceSpacerColumn" Width="22" /><ColumnDefinition Width="0.88*" /></Grid.ColumnDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition x:Name="RequestColumn" Width="1.22*" /><ColumnDefinition x:Name="WorkspaceSpacerColumn" Width="22" /><ColumnDefinition x:Name="RecordsColumn" Width="0.88*" /></Grid.ColumnDefinitions>
             <Grid x:Name="RequestArea">
-                <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
                     <Border Margin="0,0,12,0" Style="{StaticResource CardStyle}" Padding="20">
                         <StackPanel x:Name="RequestForm">
                             <StackPanel Margin="0,0,0,16">
@@ -158,22 +174,138 @@
                                        Text="Use quando um pedido aberto pela conta atual estiver impedindo a criação de outro." />
                         </StackPanel>
                     </Border>
+                    <Border Margin="0,12,12,0" Padding="14" Background="{StaticResource BrandYellowSoft}"
+                            BorderBrush="#EDE337" BorderThickness="1" CornerRadius="11">
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                            <Border Width="30" Height="30" Margin="0,0,10,0" Background="{StaticResource BrandYellow}" CornerRadius="15">
+                                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           FontFamily="Segoe MDL2 Assets" FontSize="15" Text="&#xE715;" />
+                            </Border>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock FontSize="11" FontWeight="Bold" Text="Destino do comprovante" />
+                                <TextBlock x:Name="CooperadoDestinationEmailText" Margin="0,3,0,0" FontSize="11"
+                                           Foreground="#595A55" TextWrapping="Wrap"
+                                           Text="NÃO CONFIGURADO — nenhum comprovante será enviado." />
+                                <Border Margin="0,12,0,0" Padding="10" Background="White"
+                                        BorderBrush="#D8D9D5" BorderThickness="1" CornerRadius="8">
+                                    <StackPanel>
+                                        <TextBlock FontSize="9" FontWeight="Bold" Foreground="#3E4146"
+                                                   Text="COMPROVANTE E HISTÓRICO" />
+                                        <TextBlock Margin="0,4,0,0" FontSize="9" Foreground="#595A55"
+                                                   TextWrapping="Wrap"
+                                                   Text="Ao finalizar o pedido, o comprovante de alterações da ANTT e o relatório histórico de cooperados serão enviados automaticamente. Se a ANTT não emitir o PDF, o resumo textual e o relatório histórico continuam sendo enviados." />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    </StackPanel>
                 </ScrollViewer>
-                    <Border Grid.Row="1" Style="{StaticResource CardStyle}" Padding="16" Margin="0,12,0,0">
+            </Grid>
+            <ScrollViewer x:Name="ProgressArea" Grid.Column="2" VerticalScrollBarVisibility="Auto">
+                <StackPanel Margin="0,0,12,0">
+                    <Border Style="{StaticResource CardStyle}" Padding="20">
                         <StackPanel>
-                            <TextBlock Text="Andamento" FontSize="13" FontWeight="Bold" />
-                            <ProgressBar x:Name="OperationProgress" Height="5" Margin="0,10,0,10" Visibility="Collapsed"
-                                         IsIndeterminate="True" Foreground="{StaticResource BrandYellow}" />
-                            <ScrollViewer MaxHeight="100" VerticalScrollBarVisibility="Auto">
-                            <TextBlock x:Name="OperationStatusText" Margin="0,8,0,0" FontSize="12" TextWrapping="Wrap"
-                                       Text="Preencha os dados para preparar uma inclusão ou exclusão." />
-                            </ScrollViewer>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <StackPanel>
+                                    <TextBlock FontSize="16" FontWeight="Bold" Text="Andamento" />
+                                    <TextBlock x:Name="OperationStatusText" Margin="0,4,0,0" FontSize="11"
+                                               Foreground="{StaticResource MutedText}" TextWrapping="Wrap"
+                                               Text="Aguardando preenchimento" />
+                                </StackPanel>
+                                <TextBlock x:Name="CooperadoWorkflowPercentText" Grid.Column="1" FontSize="12"
+                                           FontWeight="Bold" VerticalAlignment="Center" Text="0%" />
+                            </Grid>
+                            <ProgressBar x:Name="OperationProgress" Height="5" Margin="0,14,0,16"
+                                         Maximum="100" Value="0" Foreground="{StaticResource BrandYellow}"
+                                         Background="#ECEDE8" BorderThickness="0" />
+                            <StackPanel>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                    <Border x:Name="CooperadoStep1Dot" Style="{StaticResource CooperadoStepDotStyle}"><TextBlock x:Name="CooperadoStep1Text" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="10" FontWeight="Bold" Text="1" /></Border>
+                                    <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="11" FontWeight="SemiBold" Text="Validar CPF/CNPJ e nome" />
+                                </Grid>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                    <Border x:Name="CooperadoStep2Dot" Style="{StaticResource CooperadoStepDotStyle}"><TextBlock x:Name="CooperadoStep2Text" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="10" FontWeight="Bold" Text="2" /></Border>
+                                    <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="11" FontWeight="SemiBold" Text="Reutilizar sessão gov.br conectada" />
+                                </Grid>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                    <Border x:Name="CooperadoStep3Dot" Style="{StaticResource CooperadoStepDotStyle}"><TextBlock x:Name="CooperadoStep3Text" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="10" FontWeight="Bold" Text="3" /></Border>
+                                    <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="11" FontWeight="SemiBold" Text="Atualizar cooperados do pedido" />
+                                </Grid>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                    <Border x:Name="CooperadoStep4Dot" Style="{StaticResource CooperadoStepDotStyle}"><TextBlock x:Name="CooperadoStep4Text" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="10" FontWeight="Bold" Text="4" /></Border>
+                                    <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="11" FontWeight="SemiBold" Text="Baixar comprovante de alterações" />
+                                </Grid>
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                    <Border x:Name="CooperadoStep5Dot" Style="{StaticResource CooperadoStepDotStyle}"><TextBlock x:Name="CooperadoStep5Text" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="10" FontWeight="Bold" Text="5" /></Border>
+                                    <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="11" FontWeight="SemiBold" Text="Enviar comprovante automaticamente" />
+                                </Grid>
+                            </StackPanel>
                         </StackPanel>
                     </Border>
-            </Grid>
+                    <Border Margin="0,12,0,0" Style="{StaticResource CardStyle}" Padding="18">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <TextBlock Margin="0,0,14,0" FontSize="13" FontWeight="Bold"
+                                           TextWrapping="Wrap" Text="Status dos cooperados deste pedido" />
+                                <TextBlock x:Name="CooperadoCurrentRequestSummaryText" Grid.Column="1"
+                                           VerticalAlignment="Center" FontSize="9" FontWeight="SemiBold"
+                                           Foreground="{StaticResource MutedText}" Text="0 cooperados" />
+                            </Grid>
+                            <TextBlock Margin="0,0,0,4" FontSize="9" Foreground="{StaticResource MutedText}"
+                                       Text="Acompanhamento temporário do pedido que está sendo processado agora." />
+                            <TextBlock x:Name="EmptyCooperadoCurrentRequestMessage" Margin="0,18,0,12"
+                                       HorizontalAlignment="Center" TextAlignment="Center" FontSize="11"
+                                       Foreground="{StaticResource MutedText}"
+                                       Text="Os resultados dos cooperados aparecerão aqui ao iniciar o pedido." />
+                            <ItemsControl x:Name="CooperadoCurrentRequestStatusList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1" Padding="0,9">
+                                            <Grid>
+                                                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                <StackPanel>
+                                                    <TextBlock FontSize="12" FontWeight="Bold" Text="{Binding DisplayName}" TextWrapping="Wrap" />
+                                                    <TextBlock Margin="0,3,0,0" FontSize="9" Foreground="{StaticResource MutedText}">
+                                                        <Run Text="{Binding FormattedDocument, Mode=OneWay}" /><Run Text="  " /><Run FontWeight="SemiBold" Text="{Binding OperationLabel, Mode=OneWay}" />
+                                                    </TextBlock>
+                                                </StackPanel>
+                                                <Border Grid.Column="1" Padding="8,4" CornerRadius="9">
+                                                    <Border.Style>
+                                                        <Style TargetType="Border">
+                                                            <Setter Property="Background" Value="#FFF5D4" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding Status}" Value="{x:Static models:OperationStatus.Success}"><Setter Property="Background" Value="#E8F4ED" /></DataTrigger>
+                                                                <DataTrigger Binding="{Binding Status}" Value="{x:Static models:OperationStatus.Error}"><Setter Property="Background" Value="#FBE8E7" /></DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Border.Style>
+                                                    <TextBlock FontSize="8" FontWeight="Bold" Text="{Binding StatusLabel}" />
+                                                </Border>
+                                                <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Margin="0,5,0,0" FontSize="9"
+                                                           Foreground="{StaticResource MutedText}" TextWrapping="Wrap"
+                                                           Text="{Binding Message}" />
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
             <Border x:Name="RecordsCard" Grid.Column="2" Style="{StaticResource CardStyle}" Padding="18">
                 <TabControl x:Name="RecordsTabs" BorderThickness="0" Background="White">
-                    <TabItem x:Name="HistoryTab" Header="Histórico de cooperados" Padding="14,10">
+                    <TabItem x:Name="HistoryTab" Header="Histórico de operações" Padding="14,10">
                         <Grid Margin="0,16,0,0">
                             <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
                             <DockPanel LastChildFill="True">
@@ -189,13 +321,15 @@
 </Grid>
                             </DockPanel>
                             <WrapPanel Grid.Row="1" Margin="0,10,0,0">
-                                <StackPanel Margin="0,0,8,8">
-                                    <TextBlock Text="De" FontSize="10" Margin="0,0,0,3" />
-                                    <DatePicker x:Name="StartDatePicker" Width="115" SelectedDateChanged="DateFilterChanged" />
+                                <StackPanel Margin="0,0,10,8">
+                                    <TextBlock Text="Mês" FontSize="10" Margin="0,0,0,3" />
+                                    <ComboBox x:Name="HistoryMonthComboBox" Width="150" Height="32" DisplayMemberPath="Label"
+                                              SelectionChanged="HistoryPeriodChanged" />
                                 </StackPanel>
-                                <StackPanel Margin="0,0,8,8">
-                                    <TextBlock Text="Até" FontSize="10" Margin="0,0,0,3" />
-                                    <DatePicker x:Name="EndDatePicker" Width="115" SelectedDateChanged="DateFilterChanged" />
+                                <StackPanel Margin="0,0,10,8">
+                                    <TextBlock Text="Ano" FontSize="10" Margin="0,0,0,3" />
+                                    <ComboBox x:Name="HistoryYearComboBox" Width="92" Height="32"
+                                              SelectionChanged="HistoryPeriodChanged" />
                                 </StackPanel>
                                 <StackPanel Margin="0,0,0,8">
                                     <TextBlock Text="Resultado" FontSize="10" Margin="0,0,0,3" />
@@ -214,29 +348,35 @@
                                     <ListBox.ItemContainerStyle>
                                         <Style TargetType="ListBoxItem">
                                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                            <Setter Property="Padding" Value="0" /><Setter Property="Margin" Value="0,0,0,9" />
+                                            <Setter Property="Padding" Value="0" /><Setter Property="Margin" Value="0,0,0,5" />
                                         </Style>
                                     </ListBox.ItemContainerStyle>
                                     <ListBox.ItemTemplate>
                                         <DataTemplate>
-                                            <Border BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="10" Padding="13" Background="#FAFAF7">
+                                            <Border BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="9" Padding="10,7" Background="#FAFAF7"
+                                                    ToolTip="{Binding Message}">
                                                 <Grid>
                                                     <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                                     <StackPanel Margin="0,0,8,0">
-                                                        <TextBlock Text="{Binding DisplayName}" FontSize="13" FontWeight="Bold" TextWrapping="Wrap" />
-                                                        <TextBlock Text="{Binding FormattedDocument}" FontSize="11" Margin="0,3,0,0" Foreground="{StaticResource MutedText}" />
+                                                        <TextBlock Text="{Binding DisplayName}" FontSize="12" FontWeight="Bold" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Margin="0,2,0,0" FontSize="10" Foreground="{StaticResource MutedText}" TextTrimming="CharacterEllipsis">
+                                                            <Run Text="{Binding FormattedDocument, Mode=OneWay}" /><Run Text="  •  " />
+                                                            <Run Text="{Binding OperationLabel, Mode=OneWay}" /><Run Text="  •  " />
+                                                            <Run Text="{Binding Record.TimeLabel, Mode=OneWay}" />
+                                                        </TextBlock>
                                                     </StackPanel>
                                                     <Border Grid.Column="1" Style="{StaticResource HistoryBadge}" VerticalAlignment="Top">
                                                         <TextBlock Text="{Binding StatusLabel}" FontSize="9" FontWeight="Bold" />
                                                     </Border>
-                                                    <StackPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,10,0,0">
-                                                        <TextBlock Text="{Binding OperationLabel}" FontSize="11" FontWeight="SemiBold" />
-                                                        <TextBlock Text="{Binding Message}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{StaticResource MutedText}" />
-                                                    </StackPanel>
-                                                    <TextBlock Grid.Row="2" Text="{Binding Details}" FontSize="10" TextWrapping="Wrap" Margin="0,10,10,0"
-                                                               Foreground="{StaticResource MutedText}" VerticalAlignment="Center" />
-                                                    <Button Grid.Row="2" Grid.Column="1" Content="{Binding ActionLabel}" Margin="0,10,0,0"
+                                                    <Expander Grid.Row="2" Header="Detalhes" Margin="0,4,8,0" FontSize="10"
+                                                              Foreground="{StaticResource MutedText}">
+                                                        <StackPanel Margin="0,5,0,2">
+                                                            <TextBlock Text="{Binding Message}" FontSize="11" TextWrapping="Wrap" />
+                                                            <TextBlock Text="{Binding Details}" FontSize="10" TextWrapping="Wrap" Margin="0,5,0,0" />
+                                                        </StackPanel>
+                                                    </Expander>
+                                                    <Button Grid.Row="2" Grid.Column="1" Content="{Binding ActionLabel}" Margin="0,4,0,0"
                                                             Style="{StaticResource HistoryAction}" Click="HistoryAction_Click"
                                                             ToolTip="Preencher o formulário para revisar e confirmar a operação" />
                                                 </Grid>
@@ -289,7 +429,7 @@
                                         </DataGridTemplateColumn>
                                     </DataGrid.Columns>
                                 </DataGrid>
-                                <TextBlock x:Name="EmptyCatalogText" Text="Ainda não há uma base salva. Use Atualizar pela ANTT."
+                                <TextBlock x:Name="EmptyCatalogText" Text="Ainda não há uma leitura completa da ANTT."
                                            TextWrapping="Wrap" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="25"
                                            Foreground="{StaticResource MutedText}" />
                             </Grid>

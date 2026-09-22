@@ -19,6 +19,7 @@ public partial class RntrcPortalWindow : Window
     private const int StandardPortalPollAttempts = 120;
     private const int StandardPortalPollDelayMs = 500;
     private const int StandardActionAttempts = 5;
+    private const int AlterationOrderLookupChecks = 12;
     private const int MaximumVehicleProcessingAttempts = 3;
     private const int VehicleFormClosePollAttempts = 30;
     private const int TransferVerificationPollAttempts = 240;
@@ -38,6 +39,7 @@ public partial class RntrcPortalWindow : Window
     private readonly bool _cooperadoCatalogMode;
     private readonly bool _mappingMode;
     private readonly bool _cancelOpenOrderMode;
+    private readonly bool _cancelOnlyAlterationOrder;
     private readonly bool _extractOnlyMode;
     private readonly bool _keepAliveAfterLogin;
     private readonly bool _hideAutomationWindow;
@@ -96,6 +98,7 @@ public partial class RntrcPortalWindow : Window
     private bool _existingOrderFinalErrorHandled;
     private bool _orderOwnershipMarked;
     private string? _lastExistingOrderMessage;
+    private string? _activeVehicleOrderUrl;
     private string? _batchFailureMessage;
     private string? _lastPortalErrorMessage;
     private DateTime _lastPortalErrorAtUtc;
@@ -103,9 +106,12 @@ public partial class RntrcPortalWindow : Window
     private bool _cancelOpenOrderStarted;
     private bool _cancelSearchSubmitted;
     private int _cancelResultWithoutEditChecks;
+    private int _cancelTargetMissingChecks;
+    private string? _cancelUnavailableOrderOwner;
     private int _cancelButtonAttempts;
     private DateTime _lastCancelButtonClickUtc = DateTime.MinValue;
     private int _cancelConfirmationAttempts;
+    private bool _cancelNavigationStatusReported;
     private DateTime _lastCancelConfirmationClickUtc = DateTime.MinValue;
     private bool _authenticationCompletedRaised;
     private bool _authenticationFailureClosing;
@@ -133,6 +139,8 @@ public partial class RntrcPortalWindow : Window
     public bool NoOpenOrderFound { get; private set; }
     public bool OpenOrderOwnedByAnotherUser { get; private set; }
     public string? OpenOrderCancellationFailureMessage { get; private set; }
+    public bool ExistingAlterationOrderDetected { get; private set; }
+    public string? ExistingAlterationOrderMessage { get; private set; }
     public CooperadoWorkflowResult? CooperadoResult { get; private set; }
     public CooperadoCatalogSaveResult? CooperadoCatalogSaveResult { get; private set; }
     public IReadOnlyList<RntrcVehicleEmailResult> FinalVehicleResults => BuildFinalVehicleResults();
@@ -156,7 +164,8 @@ public partial class RntrcPortalWindow : Window
         bool allowGmailBrowserCompose = true,
         string? authenticatedGovUserName = null,
         DateTime? scheduledExtractAt = null,
-        RntrcPortalWindow? authorizedCooperadoSession = null)
+        RntrcPortalWindow? authorizedCooperadoSession = null,
+        bool cancelOnlyAlterationOrder = false)
     {
         InitializeComponent();
         _fleetExtractAuditService = new FleetExtractAuditService(_historyStorageService);
@@ -171,6 +180,7 @@ public partial class RntrcPortalWindow : Window
         _cooperadoCatalogMode = cooperadoCatalogMode;
         _mappingMode = mappingMode;
         _cancelOpenOrderMode = cancelOpenOrderMode;
+        _cancelOnlyAlterationOrder = cancelOpenOrderMode && cancelOnlyAlterationOrder;
         _extractOnlyMode = extractOnlyMode;
         _keepAliveAfterLogin = keepAliveAfterLogin;
         _hideAutomationWindow = hideAutomationWindow && !mappingMode && !keepAliveAfterLogin;
@@ -1091,6 +1101,8 @@ public partial class RntrcPortalWindow : Window
                     DateTime.UtcNow - _lastCancelConfirmationClickUtc >= StandardActionRetryInterval
                     ? "true"
                     : "false";
+                var onlyAlterationOrder = _cancelOnlyAlterationOrder ? "true" : "false";
+                var cancellationCnpj = JsonSerializer.Serialize(CoopertralCnpjDigits);
 
                 string? result;
                 try
@@ -1103,6 +1115,8 @@ public partial class RntrcPortalWindow : Window
                           const textOf = element => normalize(
                             element?.innerText || element?.value || element?.title ||
                             element?.getAttribute('aria-label'));
+                          const onlyAlterationOrder = {{onlyAlterationOrder}};
+                          const expectedCnpj = {{cancellationCnpj}};
                           const path = location.pathname.toUpperCase();
                           const bodyText = normalize(document.body?.innerText || '');
                           const busySelectors = [
@@ -1159,7 +1173,9 @@ public partial class RntrcPortalWindow : Window
                           if (accessDenied) return 'order_access_denied';
 
                           if ({{confirmationSent}} && !path.startsWith('/TRANSPORTADOR/PEDIDO/')) {
-                            return 'cancelled_after_navigation';
+                            return onlyAlterationOrder
+                              ? 'waiting_cancellation_confirmation'
+                              : 'cancelled_after_navigation';
                           }
                           if (pageBusy) return 'loading';
 
@@ -1188,7 +1204,10 @@ public partial class RntrcPortalWindow : Window
 
                             const rows = [...document.querySelectorAll('tbody tr')]
                               .filter(row => row.querySelector('td'));
-                            const edit = rows.flatMap(row => [...row.querySelectorAll('a, button')])
+                            const matchingRows = onlyAlterationOrder
+                              ? rows.filter(row => textOf(row).includes('ALTERACAODEDADOS'))
+                              : rows;
+                            const edit = matchingRows.flatMap(row => [...row.querySelectorAll('a, button')])
                               .find(element => visible(element) && !element.disabled &&
                                 (textOf(element) === 'EDITAR' ||
                                  normalize(element.className).includes('ICONACTION') && textOf(element).includes('EDITAR')));
@@ -1197,14 +1216,33 @@ public partial class RntrcPortalWindow : Window
                               return 'edit_clicked';
                             }
 
+                            if (onlyAlterationOrder && matchingRows.length === 0)
+                              return 'target_order_missing';
                             const table = document.querySelector('table');
                             if (bodyText.includes('NENHUMREGISTROENCONTRADO') ||
                                 bodyText.includes('NENHUMPEDIDOENCONTRADO') ||
                                 (table && rows.length === 0)) return 'no_order';
-                            return rows.length > 0 ? 'result_without_edit' : 'waiting_results';
+                            if (matchingRows.length > 0) {
+                              const headings = [...matchingRows[0].closest('table').querySelectorAll('thead th')]
+                                .map(textOf);
+                              const ownerIndex = headings.findIndex(heading =>
+                                heading.includes('SOLICITANTE') ||
+                                heading.includes('RESPONSAVEL') ||
+                                heading.includes('USUARIO'));
+                              const ownerCell = ownerIndex < 0 ? null :
+                                matchingRows[0].querySelectorAll('td')[ownerIndex];
+                              const ownerName = String(ownerCell?.innerText || ownerCell?.textContent || '')
+                                .trim().slice(0, 120);
+                              return 'result_without_edit:' + encodeURIComponent(ownerName);
+                            }
+                            return 'waiting_results';
                           }
 
                           if (path.startsWith('/TRANSPORTADOR/PEDIDO/')) {
+                            if (onlyAlterationOrder &&
+                                (!bodyText.includes('ALTERACAODEDADOS') ||
+                                 !bodyText.includes(expectedCnpj)))
+                              return 'unexpected_order_type';
                             const cancel = [...document.querySelectorAll(
                               'button, input[type="submit"], input[type="button"]')]
                               .find(element => visible(element) && !element.disabled && textOf(element) === 'CANCELARPEDIDO');
@@ -1253,8 +1291,11 @@ public partial class RntrcPortalWindow : Window
                 if (result is "success" or "cancelled_after_navigation")
                 {
                     OpenOrderCancelled = true;
-                    await _activeOrderOwnershipService.ClearAsync();
-                    _orderOwnershipMarked = false;
+                    if (!_cancelOnlyAlterationOrder)
+                    {
+                        await _activeOrderOwnershipService.ClearAsync();
+                        _orderOwnershipMarked = false;
+                    }
                     ReportStatus(
                         "O pedido Em Cadastramento da conta gov.br atual foi cancelado com sucesso.",
                         OperationStatus.Success,
@@ -1334,23 +1375,61 @@ public partial class RntrcPortalWindow : Window
                         BuildActiveOrderOwnershipMessage(ownership));
                     return;
                 }
-                else if (result == "result_without_edit")
+                else if (result?.StartsWith("result_without_edit:", StringComparison.Ordinal) == true)
                 {
+                    var ownerName = Uri.UnescapeDataString(result["result_without_edit:".Length..]).Trim();
+                    if (!string.IsNullOrWhiteSpace(ownerName))
+                        _cancelUnavailableOrderOwner = SafeError.Sanitize(ownerName);
                     _cancelResultWithoutEditChecks++;
                     if (_cancelResultWithoutEditChecks >= 5)
                     {
                         var ownership = await _activeOrderOwnershipService.TryGetLatestAsync();
                         OpenOrderOwnedByAnotherUser = true;
+                        var ownershipMessage = string.IsNullOrWhiteSpace(_cancelUnavailableOrderOwner)
+                            ? BuildActiveOrderOwnershipMessage(ownership)
+                            : "Solicitante informado pela ANTT: " + _cancelUnavailableOrderOwner + ".";
                         await FinishOpenOrderCancellationFailureAsync(
                             "O pedido em cadastramento foi encontrado, mas a ANTT não liberou a ação Editar para a conta conectada. " +
                             "Isso indica que o pedido foi aberto por outra conta e somente a conta autora pode cancelá-lo. " +
-                            BuildActiveOrderOwnershipMessage(ownership));
+                            ownershipMessage);
                         return;
                     }
 
                     _cancelSearchSubmitted = false;
                     ReportStatus(
                         $"O resultado ainda não liberou a ação Editar. Repetindo a consulta ({_cancelResultWithoutEditChecks}/5).",
+                        OperationStatus.Information);
+                }
+                else if (result == "target_order_missing")
+                {
+                    _cancelTargetMissingChecks++;
+                    if (_cancelTargetMissingChecks >= AlterationOrderLookupChecks)
+                    {
+                        var ownership = await _activeOrderOwnershipService.TryGetLatestAsync();
+                        await FinishOpenOrderCancellationFailureAsync(
+                            "A ANTT informou que existe um pedido de Alteração de Dados em andamento, " +
+                            "mas ele não apareceu na consulta de pedidos Em Cadastramento da conta gov.br conectada. " +
+                            "Nenhum pedido foi cancelado. Ele pode pertencer a outra conta. " +
+                            BuildActiveOrderOwnershipMessage(ownership));
+                        return;
+                    }
+                    ReportStatus("Procurando o pedido de Alteração de Dados da conta atual " +
+                        $"({_cancelTargetMissingChecks}/{AlterationOrderLookupChecks}).", OperationStatus.Information);
+                }
+                else if (result == "unexpected_order_type")
+                {
+                    await FinishOpenOrderCancellationFailureAsync(
+                        "O pedido aberto pela consulta não foi confirmado como Alteração de Dados da Coopertral. " +
+                        "O cancelamento foi interrompido para não afetar outro pedido.");
+                    return;
+                }
+                else if (result == "waiting_cancellation_confirmation" &&
+                         !_cancelNavigationStatusReported)
+                {
+                    _cancelNavigationStatusReported = true;
+                    ReportStatus(
+                        "A ANTT saiu da tela do pedido. Aguardando confirmação explícita do cancelamento " +
+                        "antes de abrir um novo pedido de placas.",
                         OperationStatus.Information);
                 }
                 else if (result == "cancel_button_visible" &&
@@ -1397,7 +1476,10 @@ public partial class RntrcPortalWindow : Window
             }
 
             await FinishOpenOrderCancellationFailureAsync(
-                "A ANTT não concluiu a consulta ou o cancelamento no tempo esperado. O pedido não foi cancelado.");
+                _cancelOnlyAlterationOrder && _cancelConfirmationAttempts > 0
+                    ? "A ANTT não confirmou o resultado do cancelamento do pedido de Alteração de Dados. " +
+                      "O aplicativo não abriu outro pedido de placas; confira Acompanhamento de Pedidos."
+                    : "A ANTT não concluiu a consulta ou o cancelamento no tempo esperado. O pedido não foi cancelado.");
         }
         finally
         {
@@ -1522,11 +1604,126 @@ public partial class RntrcPortalWindow : Window
         return false;
     }
 
+    private async Task<bool> TrySetVehiclePageSize100Async(
+        RntrcVehicleOperation vehicle)
+    {
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            string? result;
+
+            try
+            {
+                result = await ExecuteStringScriptAsync("""
+                (() => {
+                  if (!location.pathname.toUpperCase().startsWith('/TRANSPORTADOR/PEDIDO/'))
+                    return 'wrong_page';
+                  if (document.readyState !== 'complete' ||
+                      (window.jQuery && window.jQuery.active > 0))
+                    return 'waiting';
+                  const select = document.querySelector(
+                    'select#PageSelect[name="PageCount"]');
+                  const table = document.querySelector('#veiculoPedidoLista');
+
+                  if (!select || !table)
+                    return 'missing_grid';
+
+                  const option100 = [...select.options].find(option =>
+                    String(option.value || '').trim() === '100' ||
+                    String(option.textContent || '').trim() === '100');
+
+                  if (!option100)
+                    return 'missing_100';
+
+                  if (String(select.value || '').trim() ===
+                      String(option100.value || '').trim())
+                  {
+                    return 'ready';
+                  }
+
+                  // A URL dos links da grade é um endpoint parcial (GetLista).
+                  // Deixe o próprio portal tratar o change do seletor.
+                  select.value = option100.value;
+                  option100.selected = true;
+                  select.dispatchEvent(new Event('change', { bubbles: true }));
+                  return 'changed';
+                })()
+                """);
+            }
+            catch
+            {
+                result = null;
+            }
+
+            if (result == "ready")
+            {
+                ReportStatus(
+                    "Grade confirmada com 100 veículos por página.",
+                    OperationStatus.Information,
+                    vehicle);
+
+                return true;
+            }
+
+            if (result == "wrong_page")
+            {
+                ReportStatus(
+                    "A ANTT saiu da tela do pedido durante a paginação. Restaurando a página autenticada do pedido.",
+                    OperationStatus.Information,
+                    vehicle);
+                await RecoverVehicleScreenAsync(vehicle);
+                return false;
+            }
+
+            if (result == "changed")
+            {
+                ReportStatus(
+                    "Solicitando 100 veículos por página pelo seletor da ANTT.",
+                    OperationStatus.Information,
+                    vehicle);
+                await Task.Delay(600);
+                await WaitForPortalIdleWithRetriesAsync(
+                    vehicle,
+                    "A atualização da grade de veículos",
+                    retryCount: 3,
+                    maximumAttemptsPerTry: 32);
+                if (!IsOnVehicleOrderPage())
+                {
+                    ReportStatus(
+                        "A ANTT abriu uma página inesperada durante a paginação. Recarregando o pedido e mantendo a paginação atual.",
+                        OperationStatus.Information,
+                        vehicle);
+                    await RecoverVehicleScreenAsync(vehicle);
+                    return false;
+                }
+            }
+            else
+            {
+                if (result == "missing_grid" && attempt == 0)
+                    ReportStatus("Aguardando a grade de veículos aparecer antes de alterar a paginação.",
+                        OperationStatus.Information, vehicle);
+                await Task.Delay(400);
+            }
+        }
+
+        ReportStatus(
+            "Não foi possível alterar a grade para 100 veículos por página. " +
+            "A operação continuará usando a paginação atual da ANTT.",
+            OperationStatus.Information,
+            vehicle);
+
+        return false;
+    }
+
     private async Task<bool> PrepareInclusionAsync(RntrcVehicleOperation vehicle)
     {
         _lastPortalErrorMessage = null;
         _lastPortalErrorAtUtc = DateTime.MinValue;
-        var plate = JsonSerializer.Serialize(FormatPlateForAntt(vehicle.Plate));
+        if (!IsOnVehicleOrderPage() && !await RecoverVehicleScreenAsync(vehicle))
+            return false;
+
+        var plate = JsonSerializer.Serialize(
+            FormatPlateForAntt(vehicle.Plate));
+
         var renavam = JsonSerializer.Serialize(vehicle.Renavam);
         var openAttempts = 0;
         var verificationAttempts = 0;
@@ -2194,92 +2391,11 @@ public partial class RntrcPortalWindow : Window
         var plate = JsonSerializer.Serialize(vehicle.Plate);
         var renavam = JsonSerializer.Serialize(vehicle.Renavam);
 
-        var pageSizeReady = false;
-        for (var attempt = 0; attempt < 24; attempt++)
-        {
-            string? pageSizeResult;
-            try
-            {
-                pageSizeResult = await ExecuteStringScriptAsync("""
-                (() => {
-                  const select = document.querySelector('#PageSelect');
-                  const table = document.querySelector('#veiculoPedidoLista');
-                  if (!select || !table) return 'missing_grid';
-                  const pageLinks = [...document.querySelectorAll('a[href*="PageIndex="]')];
-                  const gridUsesOneHundred = pageLinks.some(link =>
-                    /[?&]PageCount=100(?:&|$)/.test(link.getAttribute('href') || ''));
-                  if ((pageLinks.length > 0 && gridUsesOneHundred) ||
-                      (pageLinks.length === 0 && select.value === '100')) return 'ready';
-                  select.value = '100';
-                  select.dispatchEvent(new Event('change', { bubbles: true }));
-                  return 'changed';
-                })()
-                """);
-            }
-            catch
-            {
-                pageSizeResult = null;
-            }
-
-            if (pageSizeResult == "missing_grid")
-            {
-                if (attempt is 0 or 5 or 11)
-                {
-                    ReportStatus(
-                        $"A grade da frota ainda não apareceu. Repetindo o carregamento ({attempt + 1}/24).",
-                        OperationStatus.Information,
-                        vehicle);
-                }
-
-                await WaitForPortalIdleWithRetriesAsync(
-                    vehicle,
-                    "O carregamento da grade da frota",
-                    retryCount: 2,
-                    maximumAttemptsPerTry: 24);
-                await Task.Delay(500);
-                continue;
-            }
-
-            if (pageSizeResult == "ready")
-            {
-                pageSizeReady = true;
-                break;
-            }
-
-            if (pageSizeResult == "changed")
-            {
-                ReportStatus(
-                    "Exibindo 100 veículos por página antes de procurar a placa.",
-                    OperationStatus.Information,
-                    vehicle);
-                await Task.Delay(400);
-                await WaitForPortalIdleWithRetriesAsync(
-                    vehicle,
-                    "A alteração para 100 veículos por página",
-                    retryCount: 4,
-                    maximumAttemptsPerTry: 32);
-            }
-            else if (pageSizeResult is null)
-            {
-                ReportStatus(
-                    $"A ANTT não respondeu ao ajuste de 100 itens. Repetindo a etapa ({attempt + 1}/24).",
-                    OperationStatus.Information,
-                    vehicle);
-            }
-
-            await Task.Delay(250);
-        }
-
-        if (!pageSizeReady)
-        {
-            ReportStatus(
-                "Não foi possível carregar a grade da frota com 100 registros por página.",
-                OperationStatus.Error,
-                vehicle,
-                addToHistory: true);
+        if (!IsOnVehicleOrderPage() && !await RecoverVehicleScreenAsync(vehicle))
             return false;
-        }
-
+        await TrySetVehiclePageSize100Async(vehicle);
+        if (!IsOnVehicleOrderPage() && !await RecoverVehicleScreenAsync(vehicle))
+            return false;
         var returnedToFirstPage = false;
         for (var attempt = 0; attempt < 60; attempt++)
         {
@@ -2428,7 +2544,11 @@ public partial class RntrcPortalWindow : Window
                     return 'found';
                   }
                   const next = [...document.querySelectorAll('a#Proximo[href*="PageIndex="]')]
-                    .find(link => visible(link) && /[?&]PageCount=100(?:&|$)/.test(link.getAttribute('href') || ''));
+                    .find(link =>
+                      visible(link) &&
+                      !link.classList.contains('disabled') &&
+                      link.getAttribute('aria-disabled') !== 'true' &&
+                      !link.closest('.disabled'));
                   if (!next) return 'not_found';
                   next.click();
                   return 'next_page';
@@ -2844,7 +2964,7 @@ public partial class RntrcPortalWindow : Window
         var lastCreateOrderClickUtc = DateTime.MinValue;
         for (var attempt = 0; attempt < StandardPortalPollAttempts; attempt++)
         {
-            if (_existingOrderFinalErrorHandled)
+            if (_existingOrderFinalErrorHandled || ExistingAlterationOrderDetected)
             {
                 return false;
             }
@@ -2985,6 +3105,7 @@ public partial class RntrcPortalWindow : Window
 
             if (result == "ready")
             {
+                _activeVehicleOrderUrl = GetKnownVehicleOrderUrl();
                 if (!_orderOwnershipMarked)
                 {
                     _orderOwnershipMarked = await _activeOrderOwnershipService.MarkOpenedAsync(
@@ -3000,7 +3121,7 @@ public partial class RntrcPortalWindow : Window
                 ReportStatus("CNPJ 86.442.720/0001-22 selecionado. Aguardando a categoria Cooperativa.");
             }
             else if (result == "order_submitted")
-            {   
+            {
                 createOrderAttempts++;
                 lastCreateOrderClickUtc = DateTime.UtcNow;
                 ReportStatus(createOrderAttempts == 1
@@ -3194,20 +3315,32 @@ public partial class RntrcPortalWindow : Window
         return _vehicles.Count;
     }
 
-    private async Task<bool> RecoverVehicleScreenAsync(RntrcVehicleOperation vehicle)
+    private bool IsOnVehicleOrderPage() =>
+        PortalWebView.Source is { } source &&
+        source.Host.Equals("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase) &&
+        source.AbsolutePath.StartsWith("/Transportador/Pedido/", StringComparison.OrdinalIgnoreCase);
+
+    private string? GetKnownVehicleOrderUrl()
     {
         var source = PortalWebView.Source;
-        var orderUrl = source is not null &&
-                       source.Host.Contains("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase) &&
-                       source.AbsolutePath.StartsWith("/Transportador/Pedido/", StringComparison.OrdinalIgnoreCase)
-            ? source.GetLeftPart(UriPartial.Path)
-            : null;
+        if (source is not null &&
+            source.Host.Equals("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase) &&
+            source.AbsolutePath.StartsWith("/Transportador/Pedido/", StringComparison.OrdinalIgnoreCase))
+        {
+            _activeVehicleOrderUrl = source.GetLeftPart(UriPartial.Path);
+        }
+        return _activeVehicleOrderUrl;
+    }
+
+    private async Task<bool> RecoverVehicleScreenAsync(RntrcVehicleOperation vehicle)
+    {
+        var orderUrl = GetKnownVehicleOrderUrl();
 
         var formClosed = await CloseVehicleFormIfOpenAsync(reportFailure: false);
 
         if (string.IsNullOrWhiteSpace(orderUrl) || PortalWebView.CoreWebView2 is null)
         {
-            if (formClosed)
+            if (formClosed && IsOnVehicleOrderPage())
             {
                 return true;
             }
@@ -3406,12 +3539,7 @@ public partial class RntrcPortalWindow : Window
             await Task.Delay(StandardPortalPollDelayMs);
         }
 
-        var source = PortalWebView.Source;
-        var orderUrl = source is not null &&
-                       source.Host.Contains("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase) &&
-                       source.AbsolutePath.StartsWith("/Transportador/Pedido/", StringComparison.OrdinalIgnoreCase)
-            ? source.GetLeftPart(UriPartial.Path)
-            : null;
+        var orderUrl = GetKnownVehicleOrderUrl();
         if (!string.IsNullOrWhiteSpace(orderUrl) && PortalWebView.CoreWebView2 is not null)
         {
             ReportStatus(
@@ -4980,6 +5108,16 @@ public partial class RntrcPortalWindow : Window
         ExtractDownloaded = !sendWithoutAttachment;
         _emailDispatchInProgress = true;
         var results = BuildFinalVehicleResults();
+        var cooperadoEmailResults = CooperadoResult?.Operations
+            .Select(operation => new CooperadoEmailResult(
+                operation.Request.OperationType,
+                CooperadoHistoryRow.FormatDocument(operation.Request.Document),
+                string.IsNullOrWhiteSpace(operation.ResolvedName)
+                    ? operation.Request.ExpectedName
+                    : operation.ResolvedName,
+                operation.Succeeded,
+                operation.Message))
+            .ToArray() ?? [];
         PendingEmail = new EmailDeliveryRequest
         {
             AttachmentPath = sendWithoutAttachment ? "" : downloadPath!,
@@ -4988,6 +5126,7 @@ public partial class RntrcPortalWindow : Window
             AttachmentWarning = attachmentWarning ?? "",
             Recipients = _emailDestinationService.GetConfiguredAddresses().ToArray(),
             VehicleResults = results.ToArray(),
+            CooperadoResults = cooperadoEmailResults,
             GovUserName = _requestingGovUserName,
             SubjectOverride = _cooperadoRequests.Count == 0 ? "" : _cooperadoRequests.Count == 1
                 ? $"{_cooperadoRequests[0].OperationLabel.ToUpperInvariant()} NA ANTT - " +
@@ -5024,7 +5163,13 @@ public partial class RntrcPortalWindow : Window
                             SafeError.Message(markerError);
                     }
                 }
-                ReportStatus("O PDF não foi obtido. Enviando por e-mail os resultados das placas com o aviso para emissão manual.");
+                ReportStatus(_cooperadoRequests.Count > 0
+                    ? "O comprovante PDF não foi obtido. Enviando o resumo das alterações de cooperados e o relatório histórico."
+                    : "O PDF não foi obtido. Enviando por e-mail os resultados das placas com o aviso para emissão manual.");
+            }
+            else if (_cooperadoRequests.Count > 0)
+            {
+                ReportStatus("Comprovante de alterações baixado. Preparando o comprovante e o relatório histórico para envio.");
             }
             else
             {
@@ -5047,7 +5192,9 @@ public partial class RntrcPortalWindow : Window
                 PendingEmail.LastError = "";
                 PendingEmail.FailureKind = OutlookFailureKind.None;
                 new EmailDeliveryStore().Save(PendingEmail);
-                ReportStatus("O arquivo do extrato não pôde ser anexado. Enviando somente os resultados das placas.");
+                ReportStatus(_cooperadoRequests.Count > 0
+                    ? "O comprovante não pôde ser anexado. Enviando o resumo das alterações e o relatório histórico."
+                    : "O arquivo do extrato não pôde ser anexado. Enviando somente os resultados das placas.");
                 result = await deliveryService.SendAsync(PendingEmail);
             }
 
@@ -5073,7 +5220,8 @@ public partial class RntrcPortalWindow : Window
                         PendingEmail.AttachmentWarning,
                         PendingEmail.AnttSummary,
                         PendingEmail.AdditionalAttachmentPaths,
-                        PendingEmail.Subject));
+                        PendingEmail.Subject,
+                        PendingEmail.CooperadoResults));
                     message += " " + SafeError.Sanitize(gmail.Message);
                     if (gmail.Sent)
                     {
@@ -5103,9 +5251,10 @@ public partial class RntrcPortalWindow : Window
                     }
                 }
                 if (ExtractAttachedToEmail && !string.IsNullOrWhiteSpace(downloadPath))
-                {
-                    message += " " + DeleteLocalExtractAfterConfirmedSend(downloadPath);
-                }
+                    PendingEmail.AttachmentPath = downloadPath;
+                message += " " + ConfirmedEmailAttachmentCleanupService.DeleteLocalCopies(
+                    PendingEmail,
+                    ExtractAttachedToEmail);
             }
             else
             {
@@ -5116,8 +5265,13 @@ public partial class RntrcPortalWindow : Window
                 ? ""
                 : EmailSent
                     ? PendingEmail.AttachmentWarning
-                    : PendingEmail.LastError;
-            var detail = PendingEmail.AnttSummary + " " + message +
+                    : result.AcceptanceUncertain
+                        ? "O pedido foi concluído. O Outlook recebeu ou está processando a mensagem, mas o envio ainda não foi confirmado em Itens Enviados. O comprovante e o relatório foram preservados para verificação."
+                        : PendingEmail.LastError;
+            var deliveryStatus = !EmailSent && result.AcceptanceUncertain
+                ? EmailFailureMessage
+                : message;
+            var detail = PendingEmail.AnttSummary + " " + deliveryStatus +
                 (EmailSent && !ExtractAttachedToEmail
                     ? " " + PendingEmail.AttachmentWarning
                     : !EmailSent && !sendWithoutAttachment
@@ -5128,7 +5282,8 @@ public partial class RntrcPortalWindow : Window
                 " Lote de e-mail: " + PendingEmail.Id + ".";
             ReportStatus(
                 detail,
-                EmailSent && ExtractAttachedToEmail ? OperationStatus.Success : OperationStatus.Error);
+                EmailSent ? OperationStatus.Success
+                    : result.AcceptanceUncertain ? OperationStatus.Information : OperationStatus.Error);
             // Persistência aguardada: o fechamento da janela não perde o detalhe do lote com placas.
             if (!EmailSent || !ExtractAttachedToEmail || _vehicles.Count == 0)
                 await _historyStorageService.SaveAsync(new OperationRecord(
@@ -5156,7 +5311,7 @@ public partial class RntrcPortalWindow : Window
 
     private string GetMissingPdfEmailWarning() =>
         _cooperadoRequests.Count > 0
-            ? "A ANTT não disponibilizou o comprovante PDF das alterações. Este e-mail contém o resumo textual das inclusões e exclusões de cooperados confirmadas."
+            ? "A ANTT não disponibilizou o comprovante PDF das alterações. Este e-mail contém o resultado textual das tentativas de inclusão e exclusão de cooperados."
             : MissingFleetExtractEmailWarning;
 
     private async Task<string> SaveUnexpectedFleetRemovalHistoryAsync(RntrcFleetAuditResult audit)
@@ -5208,37 +5363,6 @@ public partial class RntrcPortalWindow : Window
 
         return $"Conferência geral: {audit.CurrentVehicleCount} veículos; " +
                $"{audit.UnexpectedRemovals.Count} retirada(s) externa(s) detectada(s).";
-    }
-
-    private static string DeleteLocalExtractAfterConfirmedSend(string downloadPath)
-    {
-        const int deletionAttempts = 3;
-        for (var attempt = 1; attempt <= deletionAttempts; attempt++)
-        {
-            try
-            {
-                if (File.Exists(downloadPath))
-                {
-                    File.Delete(downloadPath);
-                }
-
-                return "A cópia local do extrato foi excluída após a confirmação do envio.";
-            }
-            catch (IOException) when (attempt < deletionAttempts)
-            {
-                Thread.Sleep(250 * attempt);
-            }
-            catch (UnauthorizedAccessException) when (attempt < deletionAttempts)
-            {
-                Thread.Sleep(250 * attempt);
-            }
-            catch (Exception ex)
-            {
-                return $"O e-mail foi enviado, mas a cópia local do extrato não pôde ser excluída. Motivo: {ex.Message}";
-            }
-        }
-
-        return "O e-mail foi enviado, mas a cópia local do extrato não pôde ser excluída após 3 tentativas.";
     }
 
     private IReadOnlyList<RntrcVehicleEmailResult> BuildEmailVehicleResults()
@@ -5860,6 +5984,22 @@ public partial class RntrcPortalWindow : Window
                 await HandleExistingFleetOrderErrorAsync(payload.Message);
                 return;
             }
+            if (_vehicles.Count > 0 && IsExistingAlterationOrderMessage(payload.Message))
+            {
+                if (!ExistingAlterationOrderDetected)
+                {
+                    ExistingAlterationOrderDetected = true;
+                    ExistingAlterationOrderMessage = payload.Message;
+                    _automaticBatchStarted = false;
+                    PublishOrderLevelStatus(
+                        "A ANTT informou que já existe um pedido de Alteração de Dados em andamento. " +
+                        "Verificando a titularidade antes de prosseguir com as placas.",
+                        OperationStatus.Information);
+                    _automationPaused = true;
+                    _ = Dispatcher.BeginInvoke(Close);
+                }
+                return;
+            }
 
             _lastPortalErrorMessage = payload.Message;
             _lastPortalErrorAtUtc = DateTime.UtcNow;
@@ -5889,6 +6029,14 @@ public partial class RntrcPortalWindow : Window
     {
         var normalized = NormalizePortalText(message);
         return normalized.Contains("JA EXISTE UM PEDIDO DE GERENCIAMENTO DE FROTA EM ANDAMENTO", StringComparison.Ordinal);
+    }
+
+    private static bool IsExistingAlterationOrderMessage(string message)
+    {
+        var normalized = NormalizePortalText(message);
+        return normalized.Contains(
+            "JA EXISTE UM PEDIDO DE ALTERACAO DE DADOS EM ANDAMENTO",
+            StringComparison.Ordinal);
     }
 
     private async Task HandleExistingFleetOrderErrorAsync(string portalMessage)
@@ -5988,6 +6136,8 @@ public partial class RntrcPortalWindow : Window
         bool addToHistory = false)
     {
         StatusText.Text = message;
+        PortalActivityBar.Visibility = status == OperationStatus.Error || _emailSentForBatch
+            ? Visibility.Collapsed : Visibility.Visible;
         (StatusPanel.Background, StatusPanel.BorderBrush) = status switch
         {
             OperationStatus.Error =>
@@ -6047,14 +6197,27 @@ public partial class RntrcPortalWindow : Window
         };
 
         var processingVehicle = vehicle ?? CurrentVehicle;
-        if (status == OperationStatus.Error && processingVehicle is not null)
+        var processingCooperado = processingVehicle is null && _cooperadoRequests.Count > 0
+            ? _activeCooperadoRequest
+            : null;
+        // Mensagens gerais de envio/cancelamento não devem apagar o motivo
+        // específico da recusa da placa no histórico e no e-mail.
+        if (status == OperationStatus.Error && vehicle is not null && !_emailDispatchInProgress)
         {
-            _latestVehicleErrorMessages[GetVehicleKey(processingVehicle)] = message;
+            var vehicleKey = GetVehicleKey(vehicle);
+            if (!_latestVehicleErrorMessages.TryGetValue(vehicleKey, out var previous) ||
+                !IsAlreadyRegisteredMessage(previous) || IsAlreadyRegisteredMessage(message))
+                _latestVehicleErrorMessages[vehicleKey] = message;
         }
         ProcessingStatusChanged?.Invoke(this, new PortalActivity(
-            processingVehicle?.Plate ?? (_cancelOpenOrderMode ? "PEDIDO" : _extractOnlyMode ? "EXTRATO" : "PORTAL"),
+            processingVehicle?.Plate ?? processingCooperado?.Document ??
+            (_cancelOpenOrderMode ? "PEDIDO" : _extractOnlyMode ? "EXTRATO" : "PORTAL"),
             processingVehicle is null
-                ? _cancelOpenOrderMode ? "Cancelamento de pedido" : _extractOnlyMode ? "Emissão de extrato" : "Sessão RNTRC"
+                ? processingCooperado is not null
+                    ? processingCooperado.OperationType == OperationType.Include
+                        ? "Inclusão de cooperado"
+                        : "Exclusão de cooperado"
+                    : _cancelOpenOrderMode ? "Cancelamento de pedido" : _extractOnlyMode ? "Emissão de extrato" : "Sessão RNTRC"
                 : processingVehicle.OperationType == OperationType.Include ? "Inclusão" : "Exclusão",
             status,
             message));

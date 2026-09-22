@@ -17,6 +17,12 @@ public sealed record MailDeliveryObservation(
     string? EntryId = null,
     string? StoreId = null,
     bool IsOutbox = false);
+public sealed record CooperadoEmailResult(
+    OperationType OperationType,
+    string Document,
+    string Name,
+    bool Succeeded,
+    string Message);
 public interface IOutlookDeliverySession : IDisposable
 {
     MailDeliveryObservation Inspect(EmailDeliveryRequest request);
@@ -37,6 +43,7 @@ public sealed class EmailDeliveryRequest : INotifyPropertyChanged
     public string AttachmentWarning { get; set; } = "";
     public string[] Recipients { get; set; } = [];
     public RntrcVehicleEmailResult[] VehicleResults { get; set; } = [];
+    public CooperadoEmailResult[] CooperadoResults { get; set; } = [];
     public RntrcFleetAuditResult? FleetAudit { get; set; }
     public StoredFleetSnapshot? FleetSnapshot { get; set; }
     public bool FleetSnapshotCommitted { get; set; }
@@ -117,8 +124,17 @@ public sealed class EmailDeliveryStore
 
 public static class SafeError
 {
-    public static string Message(Exception error) =>
-        Sanitize(error.GetBaseException().Message) + $" (código 0x{error.GetBaseException().HResult:X8})";
+    public static string Message(Exception error)
+    {
+        var cause = error.GetBaseException();
+        var message = Sanitize(cause.Message);
+        // OutlookDeliveryException já descreve a situação e carrega o código
+        // COM original quando relevante. Seu HResult genérico só duplicava o aviso.
+        if (cause is OutlookDeliveryException ||
+            message.Contains($"0x{cause.HResult:X8}", StringComparison.OrdinalIgnoreCase))
+            return message;
+        return message + $" (código 0x{cause.HResult:X8})";
+    }
 
     public static string Sanitize(string? text)
     {
@@ -131,6 +147,92 @@ public static class SafeError
         value = Regex.Replace(value, @"(?i)(https?://)[^\s/@]+:[^\s/@]+@", "$1[REMOVIDO]@");
         value = Regex.Replace(value, @"(?i)(https?://[^\s?]+)\?[^\s]+", "$1?[REMOVIDO]");
         return value;
+    }
+}
+
+public static class ConfirmedEmailAttachmentCleanupService
+{
+    public static string DeleteLocalCopies(
+        EmailDeliveryRequest request,
+        bool primaryAttachmentIncluded)
+    {
+        if (!request.Confirmed) return "";
+
+        var deletedPrimary = false;
+        var deletedAdditional = 0;
+        var failures = new List<string>();
+        var processedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (primaryAttachmentIncluded && !string.IsNullOrWhiteSpace(request.AttachmentPath))
+        {
+            var primaryResult = TryDelete(request.AttachmentPath, processedPaths);
+            deletedPrimary = primaryResult.Deleted;
+            if (!string.IsNullOrWhiteSpace(primaryResult.Error))
+                failures.Add("extrato: " + primaryResult.Error);
+        }
+
+        foreach (var path in request.AdditionalAttachmentPaths ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            var additionalResult = TryDelete(path, processedPaths);
+            if (additionalResult.Deleted) deletedAdditional++;
+            if (!string.IsNullOrWhiteSpace(additionalResult.Error))
+                failures.Add(Path.GetFileName(path) + ": " + additionalResult.Error);
+        }
+
+        var details = new List<string>();
+        if (deletedPrimary)
+            details.Add("A cópia local do extrato foi excluída após a confirmação do envio.");
+        if (deletedAdditional > 0)
+            details.Add(deletedAdditional == 1
+                ? "O relatório local de cooperados foi excluído após a confirmação do envio."
+                : $"Os {deletedAdditional} relatórios locais de cooperados foram excluídos após a confirmação do envio.");
+        if (failures.Count > 0)
+            details.Add("O e-mail foi confirmado, mas alguns arquivos locais permaneceram: " +
+                        string.Join("; ", failures) + ".");
+        return string.Join(" ", details);
+    }
+
+    private static (bool Deleted, string Error) TryDelete(
+        string path,
+        HashSet<string> processedPaths)
+    {
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+        }
+        catch (Exception ex)
+        {
+            return (false, SafeError.Message(ex));
+        }
+
+        if (!processedPaths.Add(fullPath) || !File.Exists(fullPath))
+            return (false, "");
+
+        const int deletionAttempts = 3;
+        for (var attempt = 1; attempt <= deletionAttempts; attempt++)
+        {
+            try
+            {
+                File.Delete(fullPath);
+                return (true, "");
+            }
+            catch (IOException) when (attempt < deletionAttempts)
+            {
+                Thread.Sleep(250 * attempt);
+            }
+            catch (UnauthorizedAccessException) when (attempt < deletionAttempts)
+            {
+                Thread.Sleep(250 * attempt);
+            }
+            catch (Exception ex)
+            {
+                return (false, SafeError.Message(ex));
+            }
+        }
+
+        return (false, "não pôde ser excluído após 3 tentativas");
     }
 }
 

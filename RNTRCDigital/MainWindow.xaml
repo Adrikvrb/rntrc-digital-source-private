@@ -128,10 +128,11 @@
             <Setter Property="Margin" Value="0,0,10,0" />
         </Style>
         <DataTemplate DataType="{x:Type models:OperationRecord}">
-            <Border BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1" Padding="0,9">
+            <Border BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1" Padding="0,5"
+                    ToolTip="{Binding Message}">
                 <Grid>
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="132" />
+                        <ColumnDefinition Width="112" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
@@ -140,7 +141,7 @@
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
-                    <Border Grid.Row="0" Grid.RowSpan="3" Grid.Column="0" MinWidth="104" Margin="0,0,14,0"
+                    <Border Grid.Row="0" Grid.RowSpan="3" Grid.Column="0" MinWidth="96" Margin="0,0,10,0"
                             HorizontalAlignment="Center" VerticalAlignment="Center"
                             CornerRadius="10" Padding="10,4">
                         <Border.Style>
@@ -180,24 +181,13 @@
                     </Border>
                     <TextBlock Grid.Row="0" Grid.Column="1" VerticalAlignment="Center" FontSize="13" FontWeight="Bold"
                                TextWrapping="Wrap" Text="{Binding VehicleLabel}" />
-                    <TextBlock Grid.Row="1" Grid.Column="1" Margin="0,3,0,0" FontSize="11" Foreground="{StaticResource MutedText}">
+                    <TextBlock Grid.Row="1" Grid.Column="1" Margin="0,1,0,0" FontSize="10" Foreground="{StaticResource MutedText}" TextTrimming="CharacterEllipsis">
                         <Run Text="{Binding OperationLabel, Mode=OneWay}" /><Run Text="  •  " /><Run Text="{Binding TimeLabel, Mode=OneWay}" /><Run Text="  •  " /><Run Text="{Binding UserLabel, Mode=OneWay}" />
                     </TextBlock>
-                    <TextBlock Grid.Row="2" Grid.Column="1" Margin="0,4,12,0" FontSize="10" Foreground="{StaticResource MutedText}" TextWrapping="Wrap" Text="{Binding Message}">
-                        <TextBlock.Style>
-                            <Style TargetType="TextBlock">
-                                <Setter Property="Visibility" Value="Visible" />
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding Message}" Value="{x:Null}">
-                                        <Setter Property="Visibility" Value="Collapsed" />
-                                    </DataTrigger>
-                                    <DataTrigger Binding="{Binding Message}" Value="">
-                                        <Setter Property="Visibility" Value="Collapsed" />
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </TextBlock.Style>
-                    </TextBlock>
+                    <Expander Grid.Row="2" Grid.Column="1" Header="Detalhes" Margin="0,2,12,0"
+                              FontSize="10" Foreground="{StaticResource MutedText}">
+                        <TextBlock Margin="0,4,0,2" FontSize="10" TextWrapping="Wrap" Text="{Binding Message}" />
+                    </Expander>
                     <Button Grid.Row="0" Grid.RowSpan="3" Grid.Column="2"
                             MinWidth="142" Margin="14,0,0,0" Padding="12,7"
                             HorizontalAlignment="Right" VerticalAlignment="Center"
@@ -420,14 +410,33 @@
                         </Border>
                     </Popup>
                     <Button x:Name="QuickVehicleCatalogNavButton" Style="{StaticResource NavButtonStyle}"
-                            Click="QuickVehicleCatalogNavButton_Click">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Margin="0,0,12,0" FontFamily="Segoe MDL2 Assets" FontSize="15"
+                            HorizontalContentAlignment="Stretch"
+                            MouseEnter="QuickCatalogMenu_MouseEnter" MouseLeave="QuickCatalogMenu_MouseLeave">
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <TextBlock Margin="0,0,12,0" VerticalAlignment="Center" FontFamily="Segoe MDL2 Assets" FontSize="15"
                                        Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="&#xE8D4;" />
-                            <TextBlock Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                            <TextBlock Grid.Column="1" VerticalAlignment="Center"
+                                       Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
                                        Text="Cadastro rápido" />
-                        </StackPanel>
+                            <TextBlock Grid.Column="2" Width="16" Margin="8,0,0,0" VerticalAlignment="Center"
+                                       HorizontalAlignment="Right" TextAlignment="Center" FontFamily="Segoe MDL2 Assets" FontSize="11"
+                                       Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="&#xE76C;" />
+                        </Grid>
                     </Button>
+                    <Popup x:Name="QuickCatalogMenuPopup" PlacementTarget="{Binding ElementName=QuickVehicleCatalogNavButton}"
+                           Placement="Right" HorizontalOffset="6" AllowsTransparency="True" PopupAnimation="Fade" StaysOpen="True">
+                        <Border Padding="8" Background="White" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="10"
+                                MouseEnter="QuickCatalogMenu_MouseEnter" MouseLeave="QuickCatalogMenu_MouseLeave">
+                            <StackPanel Width="225">
+                                <Button Content="CAD. RÁPIDO PLACAS" Style="{StaticResource NavButtonStyle}"
+                                        Click="QuickVehicleCatalogNavButton_Click" />
+                                <Button x:Name="QuickCooperadoCatalogMenuButton" Content="CAD. RÁPIDO COOPERADOS"
+                                        Visibility="Collapsed" Style="{StaticResource NavButtonStyle}"
+                                        Click="QuickCooperadoCatalogMenuButton_Click" />
+                            </StackPanel>
+                        </Border>
+                    </Popup>
                     <Button x:Name="ConnectedUsersNavButton" Visibility="Collapsed"
                             Style="{StaticResource NavButtonStyle}" Click="ConnectedUsersNavButton_Click">
                         <StackPanel Orientation="Horizontal">
@@ -483,8 +492,11 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel>
-                    <TextBlock FontSize="24" FontWeight="Bold" Text="Gestão de frota RNTRC" />
-                    <TextBlock Margin="0,5,0,0" FontSize="12" Foreground="{StaticResource MutedText}" Text="Prepare o lote e conduza a atualização dentro do portal oficial da ANTT." />
+                    <TextBlock x:Name="MainSectionTitleText" FontSize="24" FontWeight="Bold"
+                               Text="Operações com placas" />
+                    <TextBlock x:Name="MainSectionDescriptionText" Margin="0,5,0,0" FontSize="12"
+                               Foreground="{StaticResource MutedText}"
+                               Text="Prepare e acompanhe pedidos de inclusão ou exclusão de veículos na ANTT." />
                 </StackPanel>
                 <Button x:Name="OpenMappingButton"
                         Grid.Column="1"
@@ -815,6 +827,10 @@
                                     <TextBlock x:Name="WorkflowPercentText" Grid.Column="1" FontSize="12" FontWeight="Bold" VerticalAlignment="Center" Text="0%" />
                                 </Grid>
                                 <ProgressBar x:Name="WorkflowProgressBar" Height="5" Margin="0,14,0,16" Maximum="100" Value="0" Foreground="{StaticResource BrandYellow}" Background="#ECEDE8" BorderThickness="0" />
+                                <ProgressBar x:Name="VehicleActivityBar" Height="4" Margin="0,-9,0,14"
+                                             Visibility="Collapsed" IsIndeterminate="True"
+                                             Foreground="{StaticResource BrandYellow}" Background="#ECEDE8"
+                                             BorderThickness="0" />
                                 <StackPanel>
                                     <Grid Margin="0,0,0,10">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
@@ -865,8 +881,11 @@
             <local:CooperadoView x:Name="CooperadoHistoryPanel" Grid.Row="2" Visibility="Collapsed" />
 
             <Grid x:Name="HistoryView" Grid.Row="2" Visibility="Collapsed">
-                <Border Style="{StaticResource CardStyle}">
-                    <Grid>
+                <Border Style="{StaticResource CardStyle}" Padding="18">
+                    <TabControl x:Name="VehicleHistoryTabs" BorderThickness="0" Background="White"
+                                SelectionChanged="VehicleHistoryTabs_SelectionChanged">
+                        <TabItem x:Name="VehicleHistoryOperationsTab" Header="Histórico de operações" Padding="14,10">
+                    <Grid Margin="0,16,0,0">
                         <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
                         <StackPanel Margin="0,0,0,18">
                             <TextBlock FontSize="18" FontWeight="Bold" Text="Histórico das operações" />
@@ -884,6 +903,8 @@
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
@@ -897,11 +918,21 @@
                                 <ComboBox x:Name="HistoryYearComboBox" Grid.Column="3" Width="92" Height="36"
                                           Margin="10,0,0,0" Padding="9,4" VerticalContentAlignment="Center"
                                           Background="White" BorderBrush="{StaticResource LineBrush}" />
-                                <TextBlock x:Name="HistoryLastRefreshText" Grid.Column="4" Margin="14,0,14,0"
+                                <TextBlock Grid.Column="4" Margin="18,0,0,0" VerticalAlignment="Center"
+                                           FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedText}" Text="RESULTADO" />
+                                <ComboBox x:Name="HistoryStatusFilter" Grid.Column="5" Width="128" Height="36"
+                                          Margin="10,0,0,0" Padding="9,4" VerticalContentAlignment="Center"
+                                          Background="White" BorderBrush="{StaticResource LineBrush}"
+                                          SelectedIndex="0" SelectionChanged="HistoryStatusFilter_SelectionChanged">
+                                    <ComboBoxItem Content="Todos" />
+                                    <ComboBoxItem Content="Confirmados" />
+                                    <ComboBoxItem Content="Com erro" />
+                                </ComboBox>
+                                <TextBlock x:Name="HistoryLastRefreshText" Grid.Column="6" Margin="14,0,14,0"
                                            HorizontalAlignment="Right" VerticalAlignment="Center"
                                            FontSize="10" Foreground="{StaticResource MutedText}"
                                            Text="Aguardando atualização" />
-                                <Button x:Name="RefreshHistoryButton" Grid.Column="5" MinWidth="170"
+                                <Button x:Name="RefreshHistoryButton" Grid.Column="7" MinWidth="170"
                                         Style="{StaticResource CompactActionButtonStyle}"
                                         Click="RefreshHistoryButton_Click">
                                     <StackPanel Orientation="Horizontal">
@@ -985,6 +1016,11 @@
                             </ListBox>
                         </Grid>
                     </Grid>
+                        </TabItem>
+                        <TabItem x:Name="VehicleHistoryCatalogTab" Header="Base vinculada à ANTT" Padding="14,10">
+                            <local:QuickVehicleCatalogView x:Name="HistoryVehicleCatalogPanel" Margin="0,16,0,0" />
+                        </TabItem>
+                    </TabControl>
                 </Border>
             </Grid>
 
@@ -1214,6 +1250,9 @@
 
             <local:QuickVehicleCatalogView x:Name="QuickVehicleCatalogPanel"
                                            Grid.Row="2" Visibility="Collapsed" />
+
+            <local:CooperadoView x:Name="QuickCooperadoCatalogPanel"
+                                 Grid.Row="2" Visibility="Collapsed" />
 
             <local:VehicleAnalysisView x:Name="VehicleAnalysisPanel"
                                        Grid.Row="2" Visibility="Collapsed" />

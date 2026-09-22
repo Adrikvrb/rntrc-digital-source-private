@@ -17,7 +17,8 @@ public sealed class GmailSmtpEmailService
         string? attachmentWarning = null,
         string? anttSummary = null,
         IReadOnlyList<string>? additionalAttachmentPaths = null,
-        string? subject = null)
+        string? subject = null,
+        IReadOnlyList<CooperadoEmailResult>? cooperadoResults = null)
     {
         if (recipients.Count == 0)
         {
@@ -42,7 +43,8 @@ public sealed class GmailSmtpEmailService
                     fleetAudit,
                     attachmentIncluded: !sendWithoutAttachment,
                     attachmentWarning: attachmentWarning,
-                    anttSummary: anttSummary),
+                    anttSummary: anttSummary,
+                    cooperadoResults: cooperadoResults),
                 IsBodyHtml = true
             };
             foreach (var recipient in recipients)

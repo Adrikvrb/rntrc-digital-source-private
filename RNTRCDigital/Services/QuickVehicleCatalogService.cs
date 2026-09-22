@@ -66,8 +66,29 @@ internal sealed class QuickVehicleCatalogService
                     ReadEvents(sharedCatalogRoot, events);
                 }
 
-                var snapshot = LoadFleetSnapshot(sharedRoot);
-                return BuildCatalog(snapshot, history, events.Values);
+                return BuildCatalog(null, history, events.Values);
+            }, cancellationToken);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    // A base vinculada mostra exclusivamente a última fotografia confirmada
+    // pelo extrato da ANTT; alterações manuais e histórico não a modificam.
+    public async Task<IReadOnlyList<QuickVehicleCatalogEntry>> LoadAnttBaseAsync(
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                _historyStorageService.RefreshSharedConnection();
+                var snapshot = LoadFleetSnapshot(_historyStorageService.SharedRoot);
+                return BuildCatalog(snapshot, [], []);
             }, cancellationToken);
         }
         finally
@@ -253,6 +274,8 @@ internal sealed class QuickVehicleCatalogService
             .Select(record => new CatalogMutation(
                 record.CreatedAt,
                 1,
+                // O cadastro rápido guarda os dados de veículos já confirmados, inclusive
+                // depois da exclusão na ANTT. Só a desativação manual remove o atalho.
                 QuickVehicleCatalogAction.Upsert,
                 NormalizePlate(record.Plate),
                 NormalizeRenavam(record.Renavam),

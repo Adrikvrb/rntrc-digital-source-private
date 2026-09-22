@@ -209,7 +209,9 @@ public sealed class CooperadoWorkflowService(
         var requestedDocument = CooperadoRequest.Digits(request.Document);
         var resolvedName = request.ExpectedName.Trim();
         CooperadoPageState? match = null;
-        if (request.OperationType == OperationType.Exclude || allowAlreadyApplied)
+        if (request.OperationType == OperationType.Exclude)
+            match = await ScanAsync(request, stopWhenFound: true);
+        else if (allowAlreadyApplied)
             match = await ScanAsync(request);
         if (request.OperationType == OperationType.Exclude)
         {
@@ -224,10 +226,6 @@ public sealed class CooperadoWorkflowService(
                 throw new CooperadoBusinessException(
                     $"Cooperado {requestedDocument} não encontrado após verificar {_pagesChecked} página(s), até o final comprovado da lista.");
             }
-            _stage = "retorno à página do cooperado";
-            match = await GoToPageAsync(match.Page);
-            if (!match.Found)
-                throw new InvalidOperationException("O cooperado não foi reencontrado na página confirmada antes da exclusão.");
             if (CooperadoRequest.Digits(match.Document) != requestedDocument)
                 throw new InvalidOperationException("O CPF/CNPJ do cooperado mudou antes da confirmação de exclusão.");
             resolvedName = string.IsNullOrWhiteSpace(match.Name) ? resolvedName : match.Name.Trim();
@@ -327,6 +325,7 @@ public sealed class CooperadoWorkflowService(
             _orderCreated = true;
             await WaitAsync("order", "order");
             await ActAsync("tab");
+
             await ScanAsync(null);
 
             _stage = "cancelamento do pedido temporário";
@@ -355,12 +354,200 @@ public sealed class CooperadoWorkflowService(
         }
     }
 
-    private async Task<CooperadoPageState> ScanAsync(CooperadoRequest? request)
+    private async Task TrySetPageSize100Async()
     {
-        _stage = request is null
+        _stage = "ajuste para 100 cooperados por página";
+        // Após abrir a aba, a ANTT ainda substitui a grade e o seletor por AJAX.
+        // Dê ao primeiro carregamento a mesma oportunidade de estabilizar que as repetições.
+        await _pause();
+        await _pause();
+        const int maximumAttempts = 3;
+        for (var attempt = 1; attempt <= maximumAttempts; attempt++)
+        {
+            report($"Tentativa {attempt}/{maximumAttempts} de configurar 100 cooperados por página.");
+            var readiness = await WaitForStablePageSizeControlAsync(maxAttempts: 30);
+            if (readiness is { State: "ready", Table: var readyTable })
+            {
+                report(
+                    $"Lista de cooperados já está configurada com até 100 registros por página " +
+                    $"({readyTable.Items.Count} registro(s) nesta página).");
+                return;
+            }
+
+            if (readiness is null)
+            {
+                report($"Tentativa {attempt}/{maximumAttempts}: a grade ou a opção 100 ainda não ficou disponível.");
+            }
+            else if (readiness is { State: "selected-100" })
+            {
+                report($"Tentativa {attempt}/{maximumAttempts}: 100 está selecionado, " +
+                    "mas aguardando a confirmação pela grade de cooperados.");
+                var loadedTable = await WaitForConfirmedPageSize100Async(maxAttempts: 20);
+                if (loadedTable is not null)
+                {
+                    report($"Lista de cooperados confirmada com até 100 registros por página " +
+                        $"({loadedTable.Items.Count} registro(s) nesta página).");
+                    return;
+                }
+                report($"Tentativa {attempt}/{maximumAttempts}: a grade ainda não confirmou a mudança.");
+            }
+            else
+            {
+                var change = await ReadAsync("page-size-100");
+                if (change.State == "ready")
+                {
+                    report("A lista já foi confirmada com 100 cooperados por página.");
+                    return;
+                }
+
+                if (change.State == "acted")
+                {
+                    report(
+                        $"Tentativa {attempt}/{maximumAttempts}: alteração para 100 solicitada. " +
+                        "Observando o carregamento da ANTT.");
+                    await _pause();
+                    await _pause();
+                    var loadedTable = await WaitForConfirmedPageSize100Async(maxAttempts: 20);
+                    if (loadedTable is not null)
+                    {
+                        report(
+                            $"Lista de cooperados confirmada com até 100 registros por página " +
+                            $"({loadedTable.Items.Count} registro(s) nesta página).");
+                        return;
+                    }
+                    report($"Tentativa {attempt}/{maximumAttempts}: a ANTT não confirmou os 100 registros no intervalo observado.");
+                }
+                else
+                {
+                    report($"Tentativa {attempt}/{maximumAttempts}: o seletor foi recriado antes da alteração.");
+                }
+            }
+
+            if (attempt < maximumAttempts)
+            {
+                report("Aguardando 2 segundos antes da próxima tentativa de configurar 100 registros.");
+                for (var interval = 0; interval < 4; interval++)
+                    await _pause();
+            }
+        }
+
+        report(
+            "A ANTT não confirmou 100 registros após 3 tentativas. " +
+            "A conferência continuará normalmente com a paginação atual do portal.");
+    }
+
+    private async Task<(string State, CooperadoPageState Table)?> WaitForStablePageSizeControlAsync(
+        int maxAttempts)
+    {
+        var stableState = "";
+        var stableCount = 0;
+        CooperadoPageState? stableTable = null;
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            try
+            {
+                var pageSize = await ReadAsync("page-size-status");
+                if (pageSize.State is "ready" or "selected-100" or "page-size-needed")
+                {
+                    var table = await ReadAsync("table");
+                    if (table.State == "table")
+                    {
+                        stableCount = stableTable is not null &&
+                                      SameStableState(stableTable, table) &&
+                                      stableState == pageSize.State
+                            ? stableCount + 1
+                            : 1;
+                        stableTable = table;
+                        stableState = pageSize.State;
+                        if (stableCount >= 4)
+                            return (pageSize.State, table);
+                    }
+                    else
+                    {
+                        stableTable = null;
+                        stableState = "";
+                        stableCount = 0;
+                    }
+                }
+                else
+                {
+                    stableTable = null;
+                    stableState = "";
+                    stableCount = 0;
+                }
+            }
+            catch
+            {
+                stableTable = null;
+                stableState = "";
+                stableCount = 0;
+            }
+
+            await _pause();
+        }
+        return null;
+    }
+
+    private async Task<CooperadoPageState?> WaitForConfirmedPageSize100Async(int maxAttempts)
+    {
+        CooperadoPageState? stableTable = null;
+        var stableCount = 0;
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            try
+            {
+                var pageSize = await ReadAsync("page-size-status");
+                if (pageSize.State == "ready")
+                {
+                    var table = await ReadAsync("table");
+                    if (table.State == "table")
+                    {
+                        stableCount = stableTable is not null && SameStableState(stableTable, table)
+                            ? stableCount + 1
+                            : 1;
+                        stableTable = table;
+                        if (stableCount >= 3 &&
+                            (await ReadAsync("page-size-status")).State == "ready")
+                            return table;
+                    }
+                    else
+                    {
+                        stableTable = null;
+                        stableCount = 0;
+                    }
+                }
+                else
+                {
+                    stableTable = null;
+                    stableCount = 0;
+                }
+            }
+            catch
+            {
+                stableTable = null;
+                stableCount = 0;
+            }
+
+            await _pause();
+        }
+        return null;
+    }
+
+    private async Task<CooperadoPageState> ScanAsync(
+        CooperadoRequest? request,
+        bool stopWhenFound = false)
+    {
+        var scanStage = request is null
             ? "leitura paginada de todos os cooperados"
             : "pesquisa paginada do cooperado";
+
+        // A ANTT pode recriar a aba após incluir/excluir e voltar o PageCount para 20.
+        // Por isso toda nova varredura tenta novamente 100 e só então inicia a paginação.
+        _stage = scanStage;
+
         await WaitAsync("first", "first", maxAttempts: 80);
+        await TrySetPageSize100Async();
+        _stage = scanStage;
         var current = await WaitAsync("table", "table");
         var signatures = new HashSet<string>(StringComparer.Ordinal);
         var catalog = new Dictionary<string, CooperadoCatalogEntry>(StringComparer.Ordinal);
@@ -396,6 +583,9 @@ public sealed class CooperadoWorkflowService(
             }
             if (request is not null && pageState.Found)
             {
+                if (stopWhenFound)
+                    return pageState;
+
                 match ??= pageState;
             }
             if (!pageState.CanNext)
@@ -460,8 +650,23 @@ public sealed class CooperadoWorkflowService(
     {
         RequireAccess();
         var value = await portal(action);
-        if (!string.IsNullOrWhiteSpace(value.Error)) throw new InvalidOperationException("ANTT: " + value.Error);
+        if (!string.IsNullOrWhiteSpace(value.Error))
+        {
+            if (IsAlreadyRegisteredError(value.Error))
+                throw new CooperadoBusinessException(
+                    "A ANTT informou que o cooperado já está cadastrado. Nenhuma nova inclusão foi realizada.");
+            throw new InvalidOperationException("ANTT: " + value.Error);
+        }
         return value;
+    }
+
+    private static bool IsAlreadyRegisteredError(string message)
+    {
+        var normalized = string.Concat(message
+            .Normalize(System.Text.NormalizationForm.FormD)
+            .Where(char.IsLetterOrDigit))
+            .ToUpperInvariant();
+        return normalized.Contains("COOPERADOJACADASTRADO", StringComparison.Ordinal);
     }
     private async Task ActAsync(string action)
     {

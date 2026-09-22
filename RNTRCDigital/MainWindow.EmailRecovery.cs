@@ -65,6 +65,8 @@ public partial class MainWindow
                 if (result.Sent)
                 {
                     await CompleteConfirmedEmailArtifactsAsync(pending, result);
+                    if (pending.CooperadoResults.Length > 0)
+                        CooperadoPanel.ConfirmEmailDelivery(pending.Id, result.AttachmentIncluded);
                     _dismissedPendingEmailIds.Remove(pending.Id);
                 }
             }
@@ -84,27 +86,18 @@ public partial class MainWindow
         EmailDeliveryRequest pending,
         OutlookSendResult result)
     {
-        if (!result.Sent || !result.AttachmentIncluded) return "";
+        if (!result.Sent) return "";
         var detail = "";
-        if (pending.FleetSnapshot is not null && !pending.FleetSnapshotCommitted)
+        if (result.AttachmentIncluded && pending.FleetSnapshot is not null && !pending.FleetSnapshotCommitted)
         {
             var auditService = new FleetExtractAuditService(_historyStorageService);
             detail += " " + await auditService.CommitAsync(pending.FleetSnapshot);
             pending.FleetSnapshotCommitted = true;
             _emailDeliveryStore.Save(pending);
         }
-        if (!string.IsNullOrWhiteSpace(pending.AttachmentPath) && File.Exists(pending.AttachmentPath))
-        {
-            try
-            {
-                File.Delete(pending.AttachmentPath);
-                detail += " A cópia local do extrato foi excluída após a confirmação do envio.";
-            }
-            catch (Exception ex)
-            {
-                detail += " A cópia local permanece: " + SafeError.Message(ex);
-            }
-        }
+        detail += " " + ConfirmedEmailAttachmentCleanupService.DeleteLocalCopies(
+            pending,
+            result.AttachmentIncluded);
         return detail.Trim();
     }
 
@@ -139,6 +132,8 @@ public partial class MainWindow
                 " Lote: " + pending.Id + "." +
                 (string.IsNullOrWhiteSpace(pending.AttachmentPath) ? "" : " PDF: " + pending.AttachmentPath);
             var completionDetail = await CompleteConfirmedEmailArtifactsAsync(pending, result);
+            if (result.Sent && pending.CooperadoResults.Length > 0)
+                CooperadoPanel.ConfirmEmailDelivery(pending.Id, result.AttachmentIncluded);
             if (!string.IsNullOrWhiteSpace(completionDetail)) detail += " " + completionDetail;
             if (result.Sent && !result.AttachmentIncluded)
             {

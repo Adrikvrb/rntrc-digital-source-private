@@ -14,6 +14,7 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -21,8 +22,8 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel>
-                        <TextBlock FontSize="18" FontWeight="Bold" Text="Cadastro rápido de veículos" />
-                        <TextBlock Margin="0,5,20,0" FontSize="11" Foreground="{StaticResource MutedText}"
+                        <TextBlock x:Name="CatalogTitleText" FontSize="18" FontWeight="Bold" Text="Cadastro rápido de veículos" />
+                        <TextBlock x:Name="CatalogDescriptionText" Margin="0,5,20,0" FontSize="11" Foreground="{StaticResource MutedText}"
                                    TextWrapping="Wrap"
                                    Text="Placas confirmadas no histórico e no extrato oficial. Digitar uma placa cadastrada no pedido preenche o RENAVAM automaticamente." />
                     </StackPanel>
@@ -34,8 +35,12 @@
                         </StackPanel>
                     </Button>
                 </Grid>
+                <ProgressBar x:Name="CatalogActivityBar" Grid.Row="1" Height="4" Margin="0,10,0,0"
+                             Visibility="Collapsed" IsIndeterminate="True"
+                             Foreground="{StaticResource BrandYellow}" Background="#ECEDE8"
+                             BorderThickness="0" />
 
-                <Grid Grid.Row="1" Margin="0,13,0,0">
+                <Grid Grid.Row="2" Margin="0,13,0,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -70,8 +75,8 @@
                 <Grid>
                     <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
                     <StackPanel Margin="0,0,0,11">
-                        <TextBlock FontSize="14" FontWeight="Bold" Text="Veículos cadastrados" />
-                        <TextBlock Margin="0,3,0,0" FontSize="10" Foreground="{StaticResource MutedText}"
+                        <TextBlock x:Name="ListTitleText" FontSize="14" FontWeight="Bold" Text="Veículos cadastrados" />
+                        <TextBlock x:Name="ListDescriptionText" Margin="0,3,0,0" FontSize="10" Foreground="{StaticResource MutedText}"
                                    Text="Clique em uma placa para consultar, usar ou editar os dados." />
                     </StackPanel>
                     <Grid Grid.Row="1">
@@ -135,7 +140,7 @@
                             <TextBlock x:Name="EditorDescriptionText" Margin="0,3,10,0" FontSize="10"
                                        Foreground="{StaticResource MutedText}" Text="Selecione uma placa ou crie um registro manual." />
                         </StackPanel>
-                        <Button Grid.Column="1" MinWidth="70" Style="{StaticResource CompactActionButtonStyle}"
+                        <Button x:Name="NewEntryButton" Grid.Column="1" MinWidth="70" Style="{StaticResource CompactActionButtonStyle}"
                                 Click="NewEntryButton_Click" Content="NOVO" />
                     </Grid>
 

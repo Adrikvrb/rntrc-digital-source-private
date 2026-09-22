@@ -133,6 +133,9 @@
                                 <TextBlock FontSize="10" FontWeight="Bold" Foreground="{StaticResource Charcoal}" Text="ANDAMENTO" />
                                 <TextBlock x:Name="StatusText" Margin="0,6,0,0" FontSize="10" Foreground="#555650" TextWrapping="Wrap"
                                            Text="Abrindo o portal oficial..." />
+                                <ProgressBar x:Name="PortalActivityBar" Height="4" Margin="0,9,0,0"
+                                             IsIndeterminate="True" Foreground="{StaticResource BrandYellow}"
+                                             Background="#ECEDE8" BorderThickness="0" />
                             </StackPanel>
                         </Border>
 

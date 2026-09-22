@@ -70,10 +70,15 @@ public partial class MainWindow : Window
             CooperadoViewMode.Operations);
         CooperadoHistoryPanel.Configure(_historyStorageService, CooperadoCatalogStorageService, () => CanManageCooperados,
             CooperadoViewMode.History);
+        QuickCooperadoCatalogPanel.Configure(_historyStorageService, CooperadoCatalogStorageService, () => CanManageCooperados,
+            CooperadoViewMode.Catalog);
         CooperadoPanel.BatchRequested += CooperadoPanel_BatchRequested;
         CooperadoPanel.CancelOpenOrderRequested += () => CancelOpenOrderButton_Click(CooperadoPanel, new RoutedEventArgs());
         CooperadoPanel.RefreshAnttRequested += CooperadoPanel_RefreshAnttRequested;
         CooperadoHistoryPanel.PrepareRequested += CooperadoHistoryPanel_PrepareRequested;
+        CooperadoHistoryPanel.RefreshAnttRequested += CooperadoHistoryPanel_RefreshAnttRequested;
+        QuickCooperadoCatalogPanel.PrepareRequested += CooperadoHistoryPanel_PrepareRequested;
+        QuickCooperadoCatalogPanel.RefreshAnttRequested += QuickCooperadoCatalogPanel_RefreshAnttRequested;
         ApplicationVersionText.Text = $"Versão instalada {_appUpdateService.CurrentVersion}";
         _scheduledExtractCoordinatorService =
             new ScheduledExtractCoordinatorService(_historyStorageService);
@@ -99,12 +104,15 @@ public partial class MainWindow : Window
         VehicleItemsControl.ItemsSource = _vehicleItems;
         ConnectedUsersList.ItemsSource = _connectedUsers;
         QuickVehicleCatalogPanel.UseRequested += QuickVehicleCatalogPanel_UseRequested;
+        HistoryVehicleCatalogPanel.UseRequested += QuickVehicleCatalogPanel_UseRequested;
+        HistoryVehicleCatalogPanel.UseAnttBasePresentation();
 
         AddVehicle(OperationType.Include, resetWorkflow: false);
         UpdateEmptyStates();
         UpdateFormState();
         _destinationEmails = _emailDestinationService.GetConfiguredAddresses();
         ConfigureDestinationEmailDisplay();
+        CooperadoPanel.SetDestinationEmails(_destinationEmails);
         UpdateGmailSettingsDisplay();
         ConfigureHistoryStorageDisplay();
 
@@ -123,6 +131,7 @@ public partial class MainWindow : Window
         {
             _historyMenuCloseTimer.Stop();
             HistoryMenuPopup.IsOpen = false;
+            QuickCatalogMenuPopup.IsOpen = false;
         };
         _scheduledExtractTimer = new DispatcherTimer
         {
@@ -152,6 +161,7 @@ public partial class MainWindow : Window
         _isAdministrator = sessionWindow.IsAdministratorSession;
         _authenticatedGovUserName = GetGovUserNameOrFallback(sessionWindow);
         QuickVehicleCatalogPanel.SetCurrentGovUser(_authenticatedGovUserName);
+        HistoryVehicleCatalogPanel.SetCurrentGovUser(_authenticatedGovUserName);
         sessionWindow.ActivityLogged += PortalWindow_ActivityLogged;
         sessionWindow.Closed += GovSessionWindow_Closed;
         ApplyAuthenticatedRoleUi();
@@ -433,6 +443,8 @@ public partial class MainWindow : Window
             && !duplicateRenavam;
 
         var canStartActivity = !_isRunning && !IsUpdateRestartCommitted;
+        VehicleActivityBar.Visibility = _isRunning && OperationView.Visibility == Visibility.Visible
+            ? Visibility.Visible : Visibility.Collapsed;
         AddInclusionButton.IsEnabled = canStartActivity;
         AddExclusionButton.IsEnabled = canStartActivity;
         VehicleItemsControl.IsEnabled = canStartActivity;
@@ -442,6 +454,7 @@ public partial class MainWindow : Window
         GmailSettingsButton.IsEnabled = canStartActivity && _isAdministrator;
         CooperadoPanel.SetAvailability(CanManageCooperados, !canStartActivity);
         CooperadoHistoryPanel.SetAvailability(CanManageCooperados, !canStartActivity);
+        QuickCooperadoCatalogPanel.SetAvailability(CanManageCooperados, !canStartActivity);
 
         ExecuteButton.IsEnabled = canStartActivity
             && _govSessionAuthenticated
@@ -497,20 +510,59 @@ public partial class MainWindow : Window
         try
         {
             _portalHadError = false;
-            var portalWindow = new RntrcPortalWindow(
-                vehicles,
-                hideAutomationWindow: !_isAdministrator,
-                allowGmailBrowserFallback: _isAdministrator,
-                authenticatedGovUserName: _authenticatedGovUserName)
+            RntrcPortalWindow portalWindow;
+            for (var openingAttempt = 0; ; openingAttempt++)
             {
-                Owner = this
-            };
-            portalWindow.ActivityLogged += PortalWindow_ActivityLogged;
-            portalWindow.ProcessingStatusChanged += PortalWindow_ProcessingStatusChanged;
-            await ShowPortalWindowUntilClosedAsync(portalWindow);
+                portalWindow = new RntrcPortalWindow(
+                    vehicles,
+                    hideAutomationWindow: !_isAdministrator,
+                    allowGmailBrowserFallback: _isAdministrator,
+                    authenticatedGovUserName: _authenticatedGovUserName)
+                {
+                    Owner = this
+                };
+                portalWindow.ActivityLogged += PortalWindow_ActivityLogged;
+                portalWindow.ProcessingStatusChanged += PortalWindow_ProcessingStatusChanged;
+                try
+                {
+                    await ShowPortalWindowUntilClosedAsync(portalWindow);
+                }
+                finally
+                {
+                    portalWindow.ActivityLogged -= PortalWindow_ActivityLogged;
+                    portalWindow.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
+                }
+
+                if (!portalWindow.ExistingAlterationOrderDetected)
+                    break;
+                if (openingAttempt > 0)
+                {
+                    var message = "A ANTT ainda informa um pedido de Alteração de Dados em andamento " +
+                        "após o cancelamento confirmado. Nenhuma nova tentativa automática será feita. " +
+                        "Confira Acompanhamento de Pedidos antes de repetir a operação.";
+                    WorkflowStatusText.Text = message;
+                    WorkflowStatusText.Foreground = (Brush)FindResource("DangerBrush");
+                    MessageBox.Show(this, message, "Pedido ainda em andamento",
+                        MessageBoxButton.OK, MessageBoxImage.Error);
+                    return;
+                }
+
+                if (!await TryRecoverBlockingAlterationOrderAsync())
+                    return;
+
+                InitializeCurrentRequestStatuses(vehicles);
+                _portalHadError = false;
+                ResetSteps();
+                SetStepState(1, StepState.Complete);
+                SetStepState(2, StepState.Complete);
+                SetStepState(3, StepState.Active);
+                WorkflowProgressBar.Value = 40;
+                WorkflowPercentText.Text = "40%";
+                WorkflowStatusText.Text =
+                    "Pedido anterior cancelado pela conta responsável; retomando a inclusão/exclusão de placas.";
+                WorkflowStatusText.Foreground = (Brush)FindResource("MutedText");
+            }
             await CaptureEmailOutcomeAsync(portalWindow);
-            portalWindow.ActivityLogged -= PortalWindow_ActivityLogged;
-            portalWindow.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
             await SaveFinalBatchVehicleHistoryAsync(
                 portalWindow.FinalVehicleResults,
                 portalWindow.EmailSent,
@@ -573,6 +625,22 @@ public partial class MainWindow : Window
                     ? (Brush)FindResource("DangerBrush")
                     : (Brush)FindResource("MutedText");
             }
+            var rejectedVehicles = portalWindow.FinalVehicleResults
+                .Where(result => !result.Succeeded).ToArray();
+            if (rejectedVehicles.Length > 0)
+            {
+                WorkflowStatusText.Text = $"{rejectedVehicles.Length} placa(s) não concluída(s). " +
+                    "Confira os motivos no alerta e no histórico.";
+                WorkflowStatusText.Foreground = (Brush)FindResource("DangerBrush");
+                MessageBox.Show(this,
+                    "A ANTT não concluiu as seguintes alterações de placas:\n\n" +
+                    string.Join("\n", rejectedVehicles.Select(result =>
+                        $"• {result.Vehicle.Plate} — RENAVAM {result.Vehicle.Renavam}: " +
+                        (string.IsNullOrWhiteSpace(result.ErrorMessage)
+                            ? "A ANTT não informou o motivo." : result.ErrorMessage))) +
+                    "\n\nOs motivos também constam no histórico e no e-mail de resultado.",
+                    "Placa não incluída/excluída", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
         finally
         {
@@ -581,6 +649,64 @@ public partial class MainWindow : Window
             UpdateFormState();
             QueuePendingUpdateRestart();
         }
+    }
+
+    private async Task<bool> TryRecoverBlockingAlterationOrderAsync()
+    {
+        WorkflowStatusText.Text =
+            "Pedido de Alteração de Dados em andamento. Procurando-o na conta gov.br conectada antes de cancelar.";
+        WorkflowStatusText.Foreground = (Brush)FindResource("MutedText");
+        var cancellation = new RntrcPortalWindow(
+            cancelOpenOrderMode: true,
+            cancelOnlyAlterationOrder: true,
+            hideAutomationWindow: !_isAdministrator,
+            authenticatedGovUserName: _authenticatedGovUserName)
+        {
+            Owner = this
+        };
+        cancellation.ActivityLogged += PortalWindow_ActivityLogged;
+        cancellation.ProcessingStatusChanged += PortalWindow_ProcessingStatusChanged;
+        try
+        {
+            await ShowPortalWindowUntilClosedAsync(cancellation);
+        }
+        catch (Exception ex)
+        {
+            var recoveryError = "Não foi possível verificar ou cancelar o pedido de Alteração de Dados: " +
+                SafeError.Message(ex) + " Nenhum novo pedido de placas foi iniciado.";
+            WorkflowStatusText.Text = recoveryError;
+            WorkflowStatusText.Foreground = (Brush)FindResource("DangerBrush");
+            MessageBox.Show(this, recoveryError, "Pedido não cancelado",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return false;
+        }
+        finally
+        {
+            cancellation.ActivityLogged -= PortalWindow_ActivityLogged;
+            cancellation.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
+            if (cancellation.IsLoaded) cancellation.Close();
+        }
+
+        if (cancellation.OpenOrderCancelled)
+            return true;
+
+        if (cancellation.AuthenticationRequired)
+            InvalidateGovSession("Sessão expirada — entre novamente");
+        var failure = cancellation.OpenOrderCancellationFailureMessage ??
+            (cancellation.AuthenticationRequired
+                ? "A sessão gov.br expirou. O pedido não foi cancelado; entre novamente."
+                : cancellation.NoOpenOrderFound
+                    ? "O pedido de Alteração de Dados não apareceu na conta gov.br conectada. " +
+                      "Nenhum pedido foi cancelado; confira Acompanhamento de Pedidos."
+                    : "Não foi possível confirmar o cancelamento do pedido de Alteração de Dados. " +
+                      "Nenhuma nova operação de placas foi iniciada.");
+        WorkflowStatusText.Text = failure;
+        WorkflowStatusText.Foreground = (Brush)FindResource("DangerBrush");
+        MessageBox.Show(this, failure,
+            cancellation.OpenOrderOwnedByAnotherUser
+                ? "Pedido aberto por outra conta" : "Pedido não cancelado",
+            MessageBoxButton.OK, MessageBoxImage.Error);
+        return false;
     }
 
     private async void DownloadCurrentExtractButton_Click(object sender, RoutedEventArgs e)
@@ -891,6 +1017,7 @@ public partial class MainWindow : Window
         }
         QuickVehicleCatalogPanel.SetCurrentGovUser(_authenticatedGovUserName);
         await QuickVehicleCatalogPanel.RefreshCatalogAsync();
+        HistoryVehicleCatalogPanel.SetCurrentGovUser(_authenticatedGovUserName);
         _historyRefreshTimer.Start();
         _scheduledExtractTimer.Start();
         _updateCheckTimer.Start();
@@ -1080,6 +1207,12 @@ public partial class MainWindow : Window
             await CooperadoPanel.RefreshAsync();
         if (CanManageCooperados && CooperadoHistoryPanel.Visibility == Visibility.Visible && !_isRunning)
             await CooperadoHistoryPanel.RefreshAsync();
+        if (CanManageCooperados && QuickCooperadoCatalogPanel.Visibility == Visibility.Visible && !_isRunning)
+            await QuickCooperadoCatalogPanel.RefreshAsync();
+        if (HistoryView.Visibility == Visibility.Visible &&
+            ReferenceEquals(VehicleHistoryTabs.SelectedItem, VehicleHistoryCatalogTab) &&
+            !_isRunning)
+            await HistoryVehicleCatalogPanel.RefreshCatalogAsync();
         if (_isAdministrator && ConnectedUsersView.Visibility == Visibility.Visible)
         {
             await RefreshConnectedUsersAsync();
@@ -1621,9 +1754,13 @@ public partial class MainWindow : Window
 
     private void ShowOperationView()
     {
+        SetMainSectionHeading("Operações com placas",
+            "Prepare e acompanhe pedidos de inclusão ou exclusão de veículos na ANTT.");
         HistoryMenuPopup.IsOpen = false;
+        QuickCatalogMenuPopup.IsOpen = false;
         CooperadoPanel.Visibility = Visibility.Collapsed;
         CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+        QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Visible;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -1637,6 +1774,13 @@ public partial class MainWindow : Window
         ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
         VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        VehicleActivityBar.Visibility = _isRunning ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SetMainSectionHeading(string title, string description)
+    {
+        MainSectionTitleText.Text = title;
+        MainSectionDescriptionText.Text = description;
     }
 
     private void HistoryVehiclesMenuButton_Click(object sender, RoutedEventArgs e)
@@ -1644,9 +1788,13 @@ public partial class MainWindow : Window
 
     private void ShowVehicleHistoryView()
     {
+        SetMainSectionHeading("Histórico de placas",
+            "Consulte operações realizadas e a última base de veículos confirmada pelo extrato da ANTT.");
         HistoryMenuPopup.IsOpen = false;
+        QuickCatalogMenuPopup.IsOpen = false;
         CooperadoPanel.Visibility = Visibility.Collapsed;
         CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+        QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Visible;
@@ -1660,11 +1808,23 @@ public partial class MainWindow : Window
         ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
         VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        VehicleHistoryTabs.SelectedItem = VehicleHistoryOperationsTab;
+    }
+
+    private async void VehicleHistoryTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!ReferenceEquals(e.Source, VehicleHistoryTabs) ||
+            !ReferenceEquals(VehicleHistoryTabs.SelectedItem, VehicleHistoryCatalogTab) ||
+            HistoryView.Visibility != Visibility.Visible)
+            return;
+        HistoryVehicleCatalogPanel.SetCurrentGovUser(_authenticatedGovUserName);
+        await HistoryVehicleCatalogPanel.RefreshCatalogAsync();
     }
 
     private void HistoryMenu_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
     {
         _historyMenuCloseTimer.Stop();
+        QuickCatalogMenuPopup.IsOpen = false;
         HistoryMenuPopup.IsOpen = true;
     }
 
@@ -1674,10 +1834,27 @@ public partial class MainWindow : Window
         _historyMenuCloseTimer.Start();
     }
 
+    private void QuickCatalogMenu_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        _historyMenuCloseTimer.Stop();
+        HistoryMenuPopup.IsOpen = false;
+        QuickCatalogMenuPopup.IsOpen = true;
+    }
+
+    private void QuickCatalogMenu_MouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        _historyMenuCloseTimer.Stop();
+        _historyMenuCloseTimer.Start();
+    }
+
     private async void QuickVehicleCatalogNavButton_Click(object sender, RoutedEventArgs e)
     {
+        SetMainSectionHeading("Cadastro rápido de placas",
+            "Use placas e RENAVAM salvos de operações confirmadas ou de registros manuais.");
+        QuickCatalogMenuPopup.IsOpen = false;
         CooperadoPanel.Visibility = Visibility.Collapsed;
         CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+        QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -1785,9 +1962,12 @@ public partial class MainWindow : Window
         {
             return;
         }
+        SetMainSectionHeading("Usuários conectados",
+            "Consulte as sessões recentes autorizadas no sistema.");
 
         CooperadoPanel.Visibility = Visibility.Collapsed;
         CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+        QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -1810,9 +1990,12 @@ public partial class MainWindow : Window
         {
             return;
         }
+        SetMainSectionHeading("Análise de veículos",
+            "Analise os dados de veículos e o histórico disponível.");
 
         CooperadoPanel.Visibility = Visibility.Collapsed;
         CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+        QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -1835,9 +2018,12 @@ public partial class MainWindow : Window
         {
             return;
         }
+        SetMainSectionHeading("Banco de dados",
+            "Consulte o armazenamento e a conexão dos dados compartilhados.");
 
         CooperadoPanel.Visibility = Visibility.Collapsed;
         CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+        QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
         OperationView.Visibility = Visibility.Collapsed;
         HistoryView.Visibility = Visibility.Collapsed;
@@ -2199,10 +2385,13 @@ public partial class MainWindow : Window
         DatabaseInfoNavButton.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Visibility = Visibility.Collapsed;
         HistoryCooperadosMenuButton.Visibility = Visibility.Collapsed;
-        if (CooperadoPanel.Visibility == Visibility.Visible || CooperadoHistoryPanel.Visibility == Visibility.Visible)
+        QuickCooperadoCatalogMenuButton.Visibility = Visibility.Collapsed;
+        if (CooperadoPanel.Visibility == Visibility.Visible || CooperadoHistoryPanel.Visibility == Visibility.Visible ||
+            QuickCooperadoCatalogPanel.Visibility == Visibility.Visible)
             ShowOperationView();
         CooperadoPanel.SetAvailability(false, false);
         CooperadoHistoryPanel.SetAvailability(false, false);
+        QuickCooperadoCatalogPanel.SetAvailability(false, false);
         _connectedUsers.Clear();
         VehicleAnalysisPanel.ClearAnalysis();
         if (ConnectedUsersView.Visibility == Visibility.Visible ||
@@ -2214,6 +2403,7 @@ public partial class MainWindow : Window
             DatabaseInfoView.Visibility = Visibility.Collapsed;
             CooperadoPanel.Visibility = Visibility.Collapsed;
             CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+            QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
             CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
             OperationView.Visibility = Visibility.Visible;
             OperationNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
@@ -2238,15 +2428,20 @@ public partial class MainWindow : Window
         ConnectedUsersNavButton.Visibility = mappingVisibility;
         VehicleAnalysisNavButton.Visibility = mappingVisibility;
         DatabaseInfoNavButton.Visibility = mappingVisibility;
-        var cooperadoVisibility = _isAdministrator ? Visibility.Visible : Visibility.Collapsed;
+        var cooperadoVisibility = CanManageCooperados ? Visibility.Visible : Visibility.Collapsed;
         CooperadoNavButton.Visibility = cooperadoVisibility;
         HistoryCooperadosMenuButton.Visibility = cooperadoVisibility;
+        QuickCooperadoCatalogMenuButton.Visibility = cooperadoVisibility;
         UpdateGmailSettingsDisplay();
         GovSessionTitleText.Text = _isAdministrator
             ? "ADMINISTRADOR GOV.BR ATIVO"
+            : _govSessionWindow?.IsCertificateSession == true
+                ? "CERTIFICADO DIGITAL ATIVO"
             : "SESSÃO GOV.BR ATIVA";
         GovSessionDetailText.Text = _isAdministrator
             ? "Mapeamento e automação visível liberados"
+            : _govSessionWindow?.IsCertificateSession == true
+                ? "Operações de cooperados liberadas"
             : "Operação automática protegida";
         GovLoginButton.Background = new SolidColorBrush(Color.FromRgb(232, 244, 237));
         GovLoginButton.BorderBrush = new SolidColorBrush(Color.FromRgb(168, 213, 188));
@@ -2375,6 +2570,7 @@ public partial class MainWindow : Window
         if (results.Any(result => result.Succeeded))
         {
             await QuickVehicleCatalogPanel.RefreshCatalogAsync();
+            await HistoryVehicleCatalogPanel.RefreshCatalogAsync();
         }
     }
 
@@ -2409,13 +2605,21 @@ public partial class MainWindow : Window
             ? string.IsNullOrWhiteSpace(HistorySearchTextBox.Text)
                 ? $"Nenhum registro encontrado em {GetSelectedHistoryMonthLabel()}."
                 : "Nenhum registro encontrado para esta placa ou RENAVAM."
-            : "Nenhum registro encontrado para esta placa ou RENAVAM.";
+            : string.IsNullOrWhiteSpace(HistorySearchTextBox.Text)
+                ? "Nenhum registro corresponde ao resultado selecionado."
+                : "Nenhum registro encontrado para esta placa ou RENAVAM com o resultado selecionado.";
         UpdateHistoryFilterSummary();
     }
 
     private bool FilterHistoryRecord(object item)
     {
         if (item is not OperationRecord record)
+        {
+            return false;
+        }
+
+        if (HistoryStatusFilter.SelectedIndex == 1 && record.Status != OperationStatus.Success ||
+            HistoryStatusFilter.SelectedIndex == 2 && record.Status != OperationStatus.Error)
         {
             return false;
         }
@@ -2432,6 +2636,13 @@ public partial class MainWindow : Window
 
     private static string NormalizeHistorySearch(string? value) =>
         string.Concat((value ?? string.Empty).Where(char.IsLetterOrDigit)).ToUpperInvariant();
+
+    private void HistoryStatusFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        _historyView.Refresh();
+        UpdateEmptyStates();
+    }
 
     private void HistorySearchTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
@@ -2493,14 +2704,13 @@ public partial class MainWindow : Window
     private void UpdateHistoryFilterSummary()
     {
         var visibleRecords = _historyView.Cast<OperationRecord>().ToArray();
+        var confirmed = visibleRecords.Count(record => record.Status == OperationStatus.Success);
+        var errors = visibleRecords.Count(record => record.Status == OperationStatus.Error);
         if (string.IsNullOrWhiteSpace(HistorySearchTextBox.Text))
         {
-            HistoryFilterResultText.Text = _operations.Count switch
-            {
-                0 => $"Nenhum registro em {GetSelectedHistoryMonthLabel()}",
-                1 => $"1 registro em {GetSelectedHistoryMonthLabel()}",
-                _ => $"{_operations.Count} registros em {GetSelectedHistoryMonthLabel()}"
-            };
+            HistoryFilterResultText.Text =
+                $"{visibleRecords.Length} de {_operations.Count} registro(s) em {GetSelectedHistoryMonthLabel()}" +
+                $"  •  {confirmed} confirmado(s)  •  {errors} com erro";
             return;
         }
 
@@ -2510,7 +2720,8 @@ public partial class MainWindow : Window
             record.OperationLabel.Contains("Exclusão", StringComparison.OrdinalIgnoreCase));
         HistoryFilterResultText.Text =
             $"{visibleRecords.Length} resultado(s) em todo o histórico  •  " +
-            $"{inclusions} inclusão(ões)  •  {exclusions} exclusão(ões)";
+            $"{inclusions} inclusão(ões)  •  {exclusions} exclusão(ões)  •  " +
+            $"{confirmed} confirmado(s)  •  {errors} com erro";
     }
 
     private string GetSelectedHistoryMonthLabel()

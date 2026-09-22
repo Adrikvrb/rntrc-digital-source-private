@@ -1,4 +1,6 @@
 using System.IO;
+using System.Net;
+using System.Net.Http;
 using System.Text.Json;
 using System.Windows;
 using RNTRCDigital.Models;
@@ -47,6 +49,16 @@ public partial class RntrcPortalWindow
         CooperadoResult = await workflow.RunBatchAsync(_cooperadoRequests);
         if (!CooperadoResult.Succeeded)
         {
+            CooperadoResult = CooperadoResult with
+            {
+                Operations = CooperadoResult.Operations.Select(operation => operation with
+                {
+                    Succeeded = false,
+                    Message = operation.Succeeded
+                        ? "Alteração preparada, mas o pedido não foi finalizado pela ANTT. " + CooperadoResult.Message
+                        : operation.Message
+                }).ToArray()
+            };
             foreach (var request in _cooperadoRequests)
             {
                 var operation = CooperadoResult.Operations.FirstOrDefault(item =>
@@ -59,8 +71,10 @@ public partial class RntrcPortalWindow
                 });
             }
             ReportStatus(CooperadoResult.Message, OperationStatus.Error);
-            await Task.Delay(250);
-            Close();
+            _emailOperationSummary = CooperadoResult.Message;
+            await SendEmailWithoutPdfAsync(
+                "O pedido de cooperados não foi finalizado pela ANTT. Confira os motivos individuais neste e-mail.");
+            if (IsLoaded) Close();
             return;
         }
         if (CooperadoResult.Succeeded)
@@ -140,7 +154,9 @@ public partial class RntrcPortalWindow
 
         if (_cooperadoReportViewerUri is null)
         {
-            var response = await PortalWebView.ExecuteScriptAsync("""
+            for (var attempt = 0; attempt < 3 && _cooperadoReportViewerUri is null; attempt++)
+            {
+                var response = await PortalWebView.ExecuteScriptAsync("""
                 (() => {
                   const normalize = value => String(value || '').normalize('NFD')
                     .replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -155,47 +171,117 @@ public partial class RntrcPortalWindow
                     .find(element => normalize(element.innerText || element.textContent || element.value ||
                       element.title || element.getAttribute('aria-label')) === 'EMITIRCOMPROVANTEALTERACOES');
                   if (!button || button.disabled) return 'waiting';
+                  const now = Date.now();
+                  if (now - Number(window.__rntrcCooperadoReportClickAt || 0) < 2500) return 'waiting';
+                  window.__rntrcCooperadoReportClickAt = now;
                   button.click();
                   return 'clicked';
                 })()
                 """);
-            var result = JsonSerializer.Deserialize<string>(response) ?? "waiting";
-            if (result != "clicked") return false;
-            for (var attempt = 0; attempt < 40 && _cooperadoReportViewerUri is null; attempt++)
-                await Task.Delay(250);
+                var result = JsonSerializer.Deserialize<string>(response) ?? "waiting";
+                if (result is not ("clicked" or "waiting")) return false;
+                for (var poll = 0; poll < 16 && _cooperadoReportViewerUri is null; poll++)
+                    await Task.Delay(250);
+            }
         }
 
         if (_cooperadoReportViewerUri is not { } viewerUri) return false;
-        PortalWebView.CoreWebView2.Navigate(viewerUri.AbsoluteUri);
-        for (var attempt = 0; attempt < 80; attempt++)
+        if (!TryGetDirectCooperadoReportUri(viewerUri, out var directReportUri))
         {
-            await Task.Delay(250);
-            if (PortalWebView.Source is { } current &&
-                current.AbsolutePath.Equals("/PdfViewer", StringComparison.OrdinalIgnoreCase))
+            ReportStatus(
+                "O visualizador abriu, mas a URL interna do comprovante de alterações não pôde ser validada.",
+                OperationStatus.Error);
+            return false;
+        }
+
+        Exception? lastFailure = null;
+        const int downloadAttempts = 4;
+        for (var attempt = 1; attempt <= downloadAttempts; attempt++)
+        {
+            try
             {
-                var readyResponse = await PortalWebView.ExecuteScriptAsync("document.readyState");
-                if (string.Equals(JsonSerializer.Deserialize<string>(readyResponse), "complete", StringComparison.Ordinal))
-                    break;
+                var cookies = await PortalWebView.CoreWebView2.CookieManager
+                    .GetCookiesAsync(directReportUri.AbsoluteUri);
+                var cookieHeader = string.Join("; ", cookies.Select(cookie => $"{cookie.Name}={cookie.Value}"));
+                if (string.IsNullOrWhiteSpace(cookieHeader))
+                    throw new InvalidOperationException("A sessão autenticada da ANTT não forneceu os cookies necessários.");
+
+                using var handler = new HttpClientHandler
+                {
+                    AllowAutoRedirect = true,
+                    AutomaticDecompression = DecompressionMethods.All,
+                    UseCookies = false
+                };
+                using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+                using var request = new HttpRequestMessage(HttpMethod.Get, directReportUri);
+                request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+                request.Headers.TryAddWithoutValidation(
+                    "Accept", "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8");
+                request.Headers.Referrer = viewerUri;
+                var userAgent = await ExecuteStringScriptAsync("navigator.userAgent");
+                if (!string.IsNullOrWhiteSpace(userAgent))
+                    request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+                response.EnsureSuccessStatusCode();
+                var pdfBytes = await response.Content.ReadAsByteArrayAsync();
+                if (pdfBytes.Length < 5 || !pdfBytes.AsSpan(0, 5).SequenceEqual("%PDF-"u8))
+                    throw new InvalidDataException("A resposta do comprovante não é um PDF válido.");
+
+                var path = CreateCooperadoChangeReportPath();
+                await File.WriteAllBytesAsync(path, pdfBytes);
+                ReportStatus("Comprovante de alterações da ANTT baixado. Preparando o envio automático.");
+                await SendEmailAsync(path, attachmentWarning: null);
+                return true;
+            }
+            catch (Exception ex) when (attempt < downloadAttempts && IsTransientDownloadFailure(ex))
+            {
+                lastFailure = ex;
+                ReportStatus(
+                    $"O download do comprovante foi interrompido. Nova tentativa {attempt + 1} de {downloadAttempts}.",
+                    OperationStatus.Information);
+                await Task.Delay(1500 * attempt);
+            }
+            catch (Exception ex)
+            {
+                lastFailure = ex;
+                break;
             }
         }
 
-        await Task.Delay(700);
-        var path = CreateCooperadoChangeReportPath();
-        var printed = await PortalWebView.CoreWebView2.PrintToPdfAsync(path);
-        if (!printed || !File.Exists(path)) return false;
-        await using (var stream = File.OpenRead(path))
+        ReportStatus(
+            "Não foi possível baixar o comprovante de alterações: " +
+            SafeError.Message(lastFailure ?? new InvalidOperationException("resposta não recebida")),
+            OperationStatus.Error);
+        return false;
+    }
+
+    private static bool TryGetDirectCooperadoReportUri(Uri candidateUri, out Uri directReportUri)
+    {
+        directReportUri = null!;
+        if (!candidateUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            !candidateUri.Host.Equals("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        Uri resolvedUri;
+        if (candidateUri.AbsolutePath.Equals("/PdfViewer", StringComparison.OrdinalIgnoreCase))
         {
-            var signature = new byte[5];
-            if (await stream.ReadAsync(signature) != signature.Length ||
-                !signature.AsSpan().SequenceEqual("%PDF-"u8))
-            {
-                File.Delete(path);
+            var nestedUrl = GetQueryParameter(candidateUri.Query, "url");
+            if (string.IsNullOrWhiteSpace(nestedUrl) || !Uri.TryCreate(candidateUri, nestedUrl, out resolvedUri!))
                 return false;
-            }
+        }
+        else
+        {
+            resolvedUri = candidateUri;
         }
 
-        ReportStatus("Comprovante de alterações da ANTT obtido. Preparando o envio automático.");
-        await SendEmailAsync(path, attachmentWarning: null);
+        if (!resolvedUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            !resolvedUri.Host.Equals("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase) ||
+            resolvedUri.AbsolutePath.Equals("/PdfViewer", StringComparison.OrdinalIgnoreCase) ||
+            resolvedUri.AbsolutePath.Equals("/Transportador/ExtratoTransportador", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        directReportUri = resolvedUri;
         return true;
     }
 
@@ -536,6 +622,99 @@ public partial class RntrcPortalWindow
                 return state('acted');
               }
 
+              if (action === 'page-size-status' || action === 'page-size-100') {
+                // A inclusão/exclusão atualiza a grade por AJAX. Enquanto essa
+                // requisição estiver ativa, os controles ainda podem pertencer à
+                // versão anterior da tabela e não devem ser manipulados.
+                if (window.jQuery && Number(window.jQuery.active || 0) > 0)
+                  return state('waiting');
+
+                const tables = [...document.querySelectorAll('table')].filter(visible);
+
+                const cooperadoTable = tables.find(item => {
+                  const heading = normalize(text(item.querySelector('thead')));
+                  return heading.includes('CPFCNPJ') &&
+                    (heading.includes('NOME') || heading.includes('COOPERADO'));
+                });
+
+                if (!cooperadoTable) {
+                  return state('waiting');
+                }
+
+                // A ANTT pode recriar o seletor mostrando 20 depois que a
+                // resposta com até 100 cooperados já foi carregada. Mais de 20
+                // CPF/CNPJs distintos na própria grade é prova independente do
+                // valor exibido pelo seletor e dos links de paginação antigos.
+                const documentColumn = [...cooperadoTable.querySelectorAll('thead th')]
+                  .findIndex(column => normalize(text(column)).includes('CPFCNPJ'));
+                const loadedDocuments = new Set([...cooperadoTable.querySelectorAll('tbody tr')]
+                  .filter(visible)
+                  .map(row => digits(text(row.querySelectorAll('td')[documentColumn])))
+                  .filter(document => document.length === 11 || document.length === 14));
+                if (loadedDocuments.size > 20)
+                  return state('ready');
+
+                // O mapeamento manual confirmou que o seletor da quantidade é:
+                // select#PageSelect[name="PageCount"].
+                const sizeSelect = [...document.querySelectorAll(
+                  'select#PageSelect[name="PageCount"], select[name="PageCount"]')]
+                  .filter(visible)[0];
+
+                if (!sizeSelect) {
+                  return state('waiting');
+                }
+
+                if (sizeSelect.disabled || sizeSelect.getAttribute('aria-disabled') === 'true')
+                  return state('waiting');
+
+                const option100 = [...sizeSelect.options].find(option => {
+                  const value = String(option.value || '').trim();
+                  const label = String(option.textContent || '').trim();
+                  return value === '100' || label === '100';
+                });
+
+                if (!option100) {
+                  return state('waiting');
+                }
+
+                const selected = sizeSelect.options[sizeSelect.selectedIndex];
+                const selectedLabel = String(selected?.textContent || '').trim();
+                const currentValue = String(
+                  sizeSelect.value || selected?.value || selected?.textContent || ''
+                ).trim();
+
+                const selected100 = currentValue === '100' || selectedLabel === '100';
+                if (selected100) {
+                  const grid = sizeSelect.closest('#cooperados') ||
+                    sizeSelect.parentElement?.parentElement || document;
+                  const links = [...grid.querySelectorAll('a[href*="PageIndex="]')]
+                    .filter(link => visible(link));
+                  const oldLinks = links.some(link => {
+                    try {
+                      return new URL(link.getAttribute('href'), location.href)
+                        .searchParams.get('PageCount') === '20';
+                    } catch { return false; }
+                  });
+                  // "selected-100" não dispara outro change. O C# aguarda a
+                  // tabela estabilizar; selecionar 100, sozinho, ainda não prova
+                  // que a nova grade foi carregada.
+                  return state(oldLinks ? 'selected-100' : 'ready');
+                }
+
+                if (action === 'page-size-status')
+                  return state('page-size-needed');
+
+                // Esta ação é chamada somente uma vez por varredura. Depois dela,
+                // o C# consulta page-size-status sem disparar novos eventos enquanto
+                // a ANTT recria a grade com os 100 registros.
+                sizeSelect.value = option100.value;
+                option100.selected = true;
+                sizeSelect.dispatchEvent(new Event('change', {
+                  bubbles: true
+                }));
+                return state('acted');
+              }
+
               const readTable = () => {
                 if (activeDialog('CRIARCOOPERADO') || activeDialog('EXCLUIRCOOPERADO')) return state('waiting');
                 const tables = [...document.querySelectorAll('table')].filter(visible);
@@ -630,9 +809,26 @@ public partial class RntrcPortalWindow
                   location.assign(orderPath);
                   return state('waiting');
                 }
-                const dialog = [...document.querySelectorAll(
-                  '.bootbox.modal, .modal.show, .ui-dialog, [role="dialog"]')]
-                  .filter(visible)[0];
+                const dialogs = [...document.querySelectorAll(
+                  '.bootbox.modal, .modal.show, .modal.in, .ui-dialog, [role="dialog"]')]
+                  .filter(visible);
+                const unsavedConfirmation = dialogs.find(element => {
+                  const message = normalize(text(element));
+                  return message.includes('OSDADOSINFORMADOSNAOFORAMSALVOS') &&
+                    message.includes('DESEJASAIRMESMOASSIM');
+                });
+                if (unsavedConfirmation) {
+                  const confirm = [...unsavedConfirmation.querySelectorAll(
+                    'button, input[type="button"], input[type="submit"]')]
+                    .filter(visible)
+                    .find(element => normalize(text(element)) === 'SIM');
+                  if (!confirm || confirm.disabled)
+                    return fail('A confirmação para sair do formulário sem salvar não apresentou o botão Sim.');
+                  clickWithCooldown('recover-unsaved-confirm', confirm);
+                  return state('waiting');
+                }
+                const dialog = dialogs.find(element =>
+                  normalize(text(element)).includes('CRIARCOOPERADO')) || dialogs[0];
                 if (dialog) {
                   const buttons = [...dialog.querySelectorAll(
                     'button, input[type="button"], input[type="submit"], [data-dismiss="modal"], .close')]
@@ -649,8 +845,12 @@ public partial class RntrcPortalWindow
                   const dismiss = [...errorElement.querySelectorAll(
                     'button, .toast-close-button, .btn-close, [data-bs-dismiss="alert"], [data-dismiss="alert"], .close')]
                     .filter(visible)[0];
-                  if (dismiss && !dismiss.disabled) dismiss.click();
-                  return state('waiting');
+                  if (dismiss && !dismiss.disabled) {
+                    dismiss.click();
+                    return state('waiting');
+                  }
+                  // Alertas de negócio sem botão, como "Cooperado já cadastrado",
+                  // não podem impedir a volta à tabela depois que o formulário fechou.
                 }
                 const current = readTable();
                 if (current.state === 'table') return current;

@@ -219,7 +219,8 @@ public sealed class OutlookEmailService
         RntrcFleetAuditResult? fleetAudit = null,
         bool attachmentIncluded = true,
         string? attachmentWarning = null,
-        string? anttSummary = null)
+        string? anttSummary = null,
+        IReadOnlyList<CooperadoEmailResult>? cooperadoResults = null)
     {
         var operations = vehicleResults.Count == 0
             ? string.Empty
@@ -251,14 +252,48 @@ public sealed class OutlookEmailService
         var operationSection = string.IsNullOrEmpty(operations)
             ? string.Empty
             : $"<div style=\"margin:0 0 16px 0;\">{operations}</div>";
-        var summarySection = string.IsNullOrWhiteSpace(anttSummary)
+        var cooperadoItems = cooperadoResults ?? [];
+        var cooperadoSection = cooperadoItems.Count == 0
             ? string.Empty
             : "<div style=\"margin:0 0 16px 0;padding:12px 14px;border:1px solid #D8D9D5;" +
-              "background:#F7F7F3;line-height:1.45;\"><strong>RESUMO CONFIRMADO PELA ANTT</strong><br>" +
+              "background:#F7F7F3;line-height:1.45;\">" +
+              (cooperadoItems.All(item => item.Succeeded)
+                  ? "<strong>ALTERAÇÕES DE COOPERADOS CONFIRMADAS PELA ANTT</strong>"
+                  : "<strong>RESULTADO DAS ALTERAÇÕES DE COOPERADOS NA ANTT</strong>") +
+              "<div style=\"margin-top:8px;\">" +
+              string.Join(string.Empty, cooperadoItems.Select(result =>
+              {
+                  var operation = result.OperationType == OperationType.Include ? "INCLUSÃO" : "EXCLUSÃO";
+                  var label = result.Succeeded ? operation : "NÃO CONCLUÍDA — " + operation;
+                  var color = result.Succeeded
+                      ? result.OperationType == OperationType.Include ? "#0067C0" : "#C62828"
+                      : "#C62828";
+                  var document = WebUtility.HtmlEncode(result.Document);
+                  var name = WebUtility.HtmlEncode(result.Name.Trim().ToUpperInvariant());
+                  var error = result.Succeeded || string.IsNullOrWhiteSpace(result.Message)
+                      ? string.Empty
+                      : "<br><span style=\"color:#C62828;\">" +
+                        WebUtility.HtmlEncode(result.Message) + "</span>";
+                  return "<div style=\"margin:0 0 6px 0;\">" +
+                         $"<span style=\"color:{color};font-weight:700;\">{label}</span>" +
+                         $" — CPF/CNPJ: <strong>{document}</strong> — NOME: <strong>{name}</strong>{error}</div>";
+              })) +
+              "</div><div style=\"margin-top:10px;padding-top:10px;border-top:1px solid #D8D9D5;\">" +
+              "<strong>CONFERÊNCIA DO COOPERADO:</strong> O CPF/CNPJ é o identificador principal " +
+              "validado pela ANTT. O nome é exibido somente para conferência e pode apresentar pequenas variações." +
+              "</div></div>";
+        var summarySection = string.IsNullOrWhiteSpace(anttSummary) ||
+            (cooperadoItems.Count > 0 && cooperadoItems.All(item => item.Succeeded))
+            ? string.Empty
+            : "<div style=\"margin:0 0 16px 0;padding:12px 14px;border:1px solid #D8D9D5;" +
+              "background:#F7F7F3;line-height:1.45;\"><strong>RESUMO DO PEDIDO NA ANTT</strong><br>" +
               WebUtility.HtmlEncode(anttSummary).Replace("\r\n", "<br>").Replace("\n", "<br>") + "</div>";
 
         var attachmentSection = attachmentIncluded
-            ? "<p style=\"margin:0 0 16px 0;\">Segue em anexo o extrato atualizado do RNTRC.</p>"
+            ? cooperadoItems.Count > 0
+                ? "<p style=\"margin:0 0 16px 0;\">Seguem em anexo o comprovante das alterações " +
+                  "emitido pela ANTT e o relatório histórico de cooperados.</p>"
+                : "<p style=\"margin:0 0 16px 0;\">Segue em anexo o extrato atualizado do RNTRC.</p>"
             : "<div style=\"margin:0 0 16px 0;padding:12px 14px;border:1px solid #E5A000;" +
               "background:#FFF4CE;color:#7A4B00;font-weight:700;line-height:1.45;\">" +
               WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(attachmentWarning)
@@ -268,6 +303,7 @@ public sealed class OutlookEmailService
         return "<html><body style=\"font-family:Calibri,Arial,sans-serif;font-size:11pt;color:#111111;\">" +
                "<p style=\"margin:0 0 16px 0;\">Prezados,</p>" +
                summarySection +
+               cooperadoSection +
                operationSection +
                BuildFleetAuditHtml(fleetAudit) +
                attachmentSection +
@@ -280,7 +316,8 @@ public sealed class OutlookEmailService
         RntrcFleetAuditResult? fleetAudit = null,
         bool attachmentIncluded = true,
         string? attachmentWarning = null,
-        string? anttSummary = null)
+        string? anttSummary = null,
+        IReadOnlyList<CooperadoEmailResult>? cooperadoResults = null)
     {
         var operations = vehicleResults.Count == 0
             ? string.Empty
@@ -303,19 +340,42 @@ public sealed class OutlookEmailService
         var operationSection = string.IsNullOrEmpty(operations)
             ? string.Empty
             : operations + Environment.NewLine + Environment.NewLine;
-        var summarySection = string.IsNullOrWhiteSpace(anttSummary)
+        var cooperadoItems = cooperadoResults ?? [];
+        var cooperadoSection = cooperadoItems.Count == 0
             ? string.Empty
-            : "RESUMO CONFIRMADO PELA ANTT" + Environment.NewLine + anttSummary.Trim() +
+            : (cooperadoItems.All(item => item.Succeeded)
+                ? "ALTERAÇÕES DE COOPERADOS CONFIRMADAS PELA ANTT"
+                : "RESULTADO DAS ALTERAÇÕES DE COOPERADOS NA ANTT") + Environment.NewLine +
+              string.Join(Environment.NewLine, cooperadoItems.Select(result =>
+              {
+                  var operation = result.OperationType == OperationType.Include ? "INCLUSÃO" : "EXCLUSÃO";
+                  var label = result.Succeeded ? operation : "NÃO CONCLUÍDA — " + operation;
+                  var error = result.Succeeded || string.IsNullOrWhiteSpace(result.Message)
+                      ? string.Empty
+                      : " — " + result.Message;
+                  return $"{label} — CPF/CNPJ: {result.Document} — NOME: " +
+                         result.Name.Trim().ToUpperInvariant() + error;
+              })) + Environment.NewLine + Environment.NewLine +
+              "CONFERÊNCIA DO COOPERADO: O CPF/CNPJ é o identificador principal validado pela ANTT. " +
+              "O nome é exibido somente para conferência e pode apresentar pequenas variações." +
+              Environment.NewLine + Environment.NewLine;
+        var summarySection = string.IsNullOrWhiteSpace(anttSummary) ||
+            (cooperadoItems.Count > 0 && cooperadoItems.All(item => item.Succeeded))
+            ? string.Empty
+            : "RESUMO DO PEDIDO NA ANTT" + Environment.NewLine + anttSummary.Trim() +
               Environment.NewLine + Environment.NewLine;
 
         var attachmentSection = attachmentIncluded
-            ? "Segue em anexo o extrato atualizado do RNTRC."
+            ? cooperadoItems.Count > 0
+                ? "Seguem em anexo o comprovante das alterações emitido pela ANTT e o relatório histórico de cooperados."
+                : "Segue em anexo o extrato atualizado do RNTRC."
             : string.IsNullOrWhiteSpace(attachmentWarning)
                 ? "Não foi possível enviar o PDF. Tente enviá-lo através do botão ‘Baixar e Enviar Extrato Atual’."
                 : attachmentWarning;
 
         return "Prezados," + Environment.NewLine + Environment.NewLine +
                summarySection +
+               cooperadoSection +
                operationSection +
                BuildFleetAuditPlainText(fleetAudit) +
                attachmentSection + Environment.NewLine + Environment.NewLine +
