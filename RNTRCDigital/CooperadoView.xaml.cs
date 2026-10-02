@@ -27,6 +27,7 @@ public partial class CooperadoView : UserControl
     private IReadOnlyList<CooperadoHistoryRow> _historyRows = [];
     private IReadOnlyList<CooperadoCatalogDisplayRow> _catalogRows = [];
     private CooperadoCatalogSnapshot? _snapshot;
+    private CooperadoCatalogSnapshot? _quickCatalogSeed;
     private readonly Dictionary<string, string> _knownCooperadoNames =
         new(StringComparer.Ordinal);
     private readonly Dictionary<CooperadoRequestItem, (string Document, string Name)>
@@ -88,7 +89,7 @@ public partial class CooperadoView : UserControl
             ? "Inclua ou exclua cooperados em um único pedido. A ANTT confirma cada CPF/CNPJ e o nome serve para conferência."
             : historyMode
                 ? "Veja as operações realizadas e, em outra guia, a última base completa conferida diretamente na ANTT."
-                : "Cooperados incluídos com sucesso em pedidos anteriores e salvos para reutilização. Esta lista não é a base atual da ANTT.";
+                : "A carga inicial importa uma vez os cooperados da base ANTT. Depois, inclusões e exclusões confirmadas mantêm esta lista para reutilização.";
         CatalogTab.Header = catalogMode ? "Cooperados salvos" : "Base vinculada à ANTT";
         ReadAnttButton.Content = catalogMode ? "Atualizar cadastro" : "Conferir na ANTT";
         ReadAnttButton.ToolTip = catalogMode
@@ -127,6 +128,7 @@ public partial class CooperadoView : UserControl
         {
             _refreshVersion++;
             _snapshot = null;
+            _quickCatalogSeed = null;
             _catalogRows = [];
             _historyRows = [];
             ResetRequest();
@@ -281,12 +283,17 @@ public partial class CooperadoView : UserControl
             var records = await recordsTask;
             var knownRecords = await knownRecordsTask;
             var snapshot = await snapshotTask;
+            var quickCatalogSeed = _mode == CooperadoViewMode.Catalog
+                ? await _catalog.LoadOrCreateQuickCatalogSeedAsync(snapshot)
+                : null;
             if (!_authorized() || version != _refreshVersion) return;
             _snapshot = snapshot;
+            _quickCatalogSeed = quickCatalogSeed;
             var anttRows = snapshot?.Items.Select(item => new CooperadoCatalogDisplayRow(item)).ToArray() ?? [];
             _catalogRows = _mode == CooperadoViewMode.Catalog
                 ? CooperadoQuickCatalogService.FromConfirmedOperations(
-                    knownRecords, snapshot?.Items).Select(item => new CooperadoCatalogDisplayRow(item)).ToArray()
+                    knownRecords, quickCatalogSeed, snapshot?.Items)
+                    .Select(item => new CooperadoCatalogDisplayRow(item)).ToArray()
                 : anttRows;
             var names = anttRows.GroupBy(item => CooperadoRequest.Digits(item.Document))
                 .ToDictionary(group => group.Key, group => group.First().Name);
@@ -328,12 +335,23 @@ public partial class CooperadoView : UserControl
             }
 
             CatalogSummaryText.Text = _mode == CooperadoViewMode.Catalog
-                ? $"{_catalogRows.Count} cooperado(s) salvos de inclusões confirmadas. Exclusões confirmadas saem desta lista. Consulte Histórico > Cooperados para ver a última base vinculada à ANTT."
+                ? quickCatalogSeed is null
+                    ? $"{_catalogRows.Count} cooperado(s) salvos de operações confirmadas. Faça a primeira conferência na ANTT para importar a carga inicial."
+                    : $"{_catalogRows.Count} cooperado(s) no cadastro rápido. Carga inicial: {quickCatalogSeed.Items.Count} registro(s) da base ANTT de {quickCatalogSeed.CapturedAtUtc.ToLocalTime():dd/MM/yyyy 'às' HH:mm}; depois dela, inclusões entram e exclusões saem somente após confirmação."
                 : snapshot is null
                     ? "Ainda não houve uma leitura completa da ANTT. Use Conferir na ANTT para obter a base vinculada."
                     : $"Última base completa conferida na ANTT: {snapshot.Items.Count} cooperado(s) em {snapshot.CapturedAtUtc.ToLocalTime():dd/MM/yyyy 'às' HH:mm}.\n" +
                       $"{snapshot.GovUserName} • {snapshot.ComputerName}. Para saber o estado neste momento, faça uma nova conferência.";
             CatalogSummaryText.Foreground = (Brush)FindResource("MutedText");
+            if (_mode == CooperadoViewMode.Catalog)
+            {
+                ReadAnttButton.Content = quickCatalogSeed is null && snapshot is null
+                    ? "Importar base da ANTT"
+                    : "Atualizar cadastro";
+                ReadAnttButton.ToolTip = quickCatalogSeed is null && snapshot is null
+                    ? "Fazer a primeira leitura oficial e usá-la como carga inicial do cadastro rápido"
+                    : "Recarregar a carga inicial e as operações confirmadas já salvas";
+            }
             ExportCatalogButton.IsEnabled = _mode == CooperadoViewMode.Catalog
                 ? _catalogRows.Count > 0 : snapshot is not null;
             ApplyFilters();
@@ -588,8 +606,8 @@ public partial class CooperadoView : UserControl
         }
         _catalogRows = entries.Values.Select(item => new CooperadoCatalogDisplayRow(item))
             .OrderBy(row => row.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
-        CatalogSummaryText.Text = $"{_catalogRows.Count} cooperado(s) salvos de inclusões confirmadas. " +
-            "Exclusões confirmadas saem desta lista. Consulte Histórico > Cooperados para ver a base da ANTT.";
+        CatalogSummaryText.Text = $"{_catalogRows.Count} cooperado(s) no cadastro rápido. " +
+            "Inclusões confirmadas entram e exclusões confirmadas saem desta lista.";
         ExportCatalogButton.IsEnabled = _catalogRows.Count > 0;
         ApplyFilters();
     }
@@ -770,13 +788,17 @@ public partial class CooperadoView : UserControl
         if (sender is FrameworkElement { DataContext: CooperadoCatalogDisplayRow row })
             PrepareRequest(row.Document, row.Name, OperationType.Exclude);
     }
-    private void ReadAntt_Click(object sender, RoutedEventArgs e)
+    private async void ReadAntt_Click(object sender, RoutedEventArgs e)
     {
         if (!_authorized() || _busy) return;
-        if (_mode == CooperadoViewMode.Catalog)
-            _ = RefreshAsync();
-        else
-            RefreshAnttRequested?.Invoke();
+        if (_mode == CooperadoViewMode.Catalog &&
+            (_quickCatalogSeed is not null || _snapshot is not null))
+        {
+            await RefreshAsync();
+            return;
+        }
+
+        RefreshAnttRequested?.Invoke();
     }
     private void ApplyFilters()
     {
@@ -798,7 +820,7 @@ public partial class CooperadoView : UserControl
         CatalogGrid.ItemsSource = catalog;
         EmptyCatalogText.Visibility = catalog.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyCatalogText.Text = _mode == CooperadoViewMode.Catalog
-            ? "Nenhuma inclusão confirmada salva no cadastro rápido corresponde a esta pesquisa."
+            ? "Nenhum cooperado do cadastro rápido corresponde a esta pesquisa."
             : _snapshot is null
                 ? "Ainda não há uma leitura completa da ANTT. Use Conferir na ANTT."
                 : "Nenhum cooperado encontrado nesta pesquisa.";
@@ -836,7 +858,7 @@ public partial class CooperadoView : UserControl
                 foreach (var item in exportItems)
                     csv.AppendLine(string.Join(";", new[] { CooperadoHistoryRow.FormatDocument(item.Document), item.Name,
                         item.BirthDate, item.LinkedAt, item.Details,
-                        isQuickCatalog ? "Inclusão confirmada no histórico" :
+                        isQuickCatalog ? "Cadastro rápido" :
                             capturedAt?.ToString("dd/MM/yyyy HH:mm") ?? "" }.Select(Csv)));
                 File.WriteAllText(dialog.FileName, csv.ToString(), new UTF8Encoding(true));
             });

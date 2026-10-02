@@ -459,6 +459,28 @@
                             <TextBlock Margin="0,0,12,0" FontFamily="Segoe MDL2 Assets" FontSize="15"
                                        Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="&#xE8B7;" />
                             <TextBlock Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="Banco de dados" />
+                            <Border x:Name="DatabaseIncidentBadge" Margin="8,0,0,0" Padding="6,2"
+                                    VerticalAlignment="Center" Background="#C62828" CornerRadius="8"
+                                    Visibility="Collapsed">
+                                <TextBlock x:Name="DatabaseIncidentCountText" FontSize="9" FontWeight="Bold"
+                                           Foreground="White" Text="0" />
+                            </Border>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="AccessValidationNavButton" Visibility="Collapsed"
+                            Style="{StaticResource NavButtonStyle}" Click="AccessValidationNavButton_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Margin="0,0,12,0" FontFamily="Segoe MDL2 Assets" FontSize="15"
+                                       Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                       Text="&#xE7BA;" />
+                            <TextBlock Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                       Text="Validações de acesso" />
+                            <Border x:Name="AccessValidationBadge" Margin="8,0,0,0" Padding="6,2"
+                                    VerticalAlignment="Center" Background="#C62828" CornerRadius="8"
+                                    Visibility="Collapsed">
+                                <TextBlock x:Name="AccessValidationCountText" FontSize="9" FontWeight="Bold"
+                                           Foreground="White" Text="0" />
+                            </Border>
                         </StackPanel>
                     </Button>
                 </StackPanel>
@@ -1224,6 +1246,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel>
                                         <TextBlock FontSize="10" Foreground="{StaticResource MutedText}" Text="Histórico em CSV" />
@@ -1234,18 +1257,217 @@
                                         <TextBlock x:Name="DatabaseControlSizeText" Margin="0,5,0,0" FontSize="13" FontWeight="Bold" Text="—" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="2">
+                                        <TextBlock FontSize="10" Foreground="{StaticResource MutedText}" Text="Cópias de segurança" />
+                                        <TextBlock x:Name="DatabaseBackupSizeText" Margin="0,5,0,0" FontSize="13" FontWeight="Bold" Text="—" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="3">
                                         <TextBlock FontSize="10" Foreground="{StaticResource MutedText}" Text="Outros arquivos" />
                                         <TextBlock x:Name="DatabaseOtherSizeText" Margin="0,5,0,0" FontSize="13" FontWeight="Bold" Text="—" />
                                     </StackPanel>
-                                    <StackPanel Grid.Column="3">
+                                    <StackPanel Grid.Column="4">
                                         <TextBlock FontSize="10" Foreground="{StaticResource MutedText}" Text="Base da instalação" />
                                         <TextBlock x:Name="DatabaseInstallationSizeText" Margin="0,5,0,0" FontSize="13" FontWeight="Bold" Text="—" />
                                     </StackPanel>
                                 </Grid>
                             </StackPanel>
                         </Border>
+
+                        <Border Margin="0,14,0,0" Style="{StaticResource CardStyle}" Padding="22">
+                            <StackPanel>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel>
+                                        <TextBlock FontSize="14" FontWeight="Bold" Text="Recuperações de arquivos" />
+                                        <TextBlock x:Name="StorageRecoveryIncidentSummaryText" Margin="0,5,0,0"
+                                                   FontSize="10" Foreground="{StaticResource MutedText}"
+                                                   TextWrapping="Wrap" Text="Nenhuma recuperação registrada." />
+                                    </StackPanel>
+                                    <Button x:Name="AcknowledgeStorageIncidentsButton" Grid.Column="1"
+                                            Margin="12,0,0,0" VerticalAlignment="Top"
+                                            Style="{StaticResource CompactActionButtonStyle}"
+                                            Content="MARCAR PENDENTES COMO ANALISADOS"
+                                            Visibility="Collapsed"
+                                            Click="AcknowledgeStorageIncidentsButton_Click" />
+                                </Grid>
+
+                                <TextBlock x:Name="StorageRecoveryEmptyText" Margin="0,16,0,0"
+                                           FontSize="11" Foreground="{StaticResource SuccessBrush}"
+                                           Text="Nenhum arquivo precisou ser recuperado por uma cópia de segurança." />
+
+                                <ItemsControl x:Name="StorageRecoveryIncidentList" Margin="0,12,0,0">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Margin="0,0,0,9" Padding="14" CornerRadius="8"
+                                                    BorderThickness="1">
+                                                <Border.Style>
+                                                    <Style TargetType="Border">
+                                                        <Setter Property="Background" Value="#FFF4E5" />
+                                                        <Setter Property="BorderBrush" Value="#E59A23" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsAcknowledged}" Value="True">
+                                                                <Setter Property="Background" Value="#F2F7F3" />
+                                                                <Setter Property="BorderBrush" Value="#9FC7AD" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                                <StackPanel>
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock FontSize="11" FontWeight="Bold" Text="{Binding Title}" />
+                                                        <Border Grid.Column="1" Margin="10,0,0,0" Padding="7,3"
+                                                                Background="#FFFFFF" CornerRadius="8">
+                                                            <TextBlock FontSize="9" FontWeight="Bold" Text="{Binding StatusLabel}" />
+                                                        </Border>
+                                                    </Grid>
+                                                    <TextBlock Margin="0,5,0,0" FontSize="10" TextWrapping="Wrap"
+                                                               Text="{Binding DetectedAtLabel}" />
+                                                    <TextBlock Margin="0,4,0,0" FontSize="10" FontWeight="SemiBold"
+                                                               TextWrapping="Wrap" Text="{Binding ImpactLabel}" />
+                                                    <TextBlock Margin="0,4,0,0" FontSize="10" TextWrapping="Wrap"
+                                                               Text="{Binding RecoveryWindowLabel}" />
+                                                    <TextBlock Margin="0,4,0,0" FontSize="9"
+                                                               Foreground="{StaticResource MutedText}"
+                                                               TextWrapping="Wrap" Text="{Binding AcknowledgementLabel}" />
+                                                    <Expander Margin="0,7,0,0" Header="Detalhes técnicos">
+                                                        <StackPanel Margin="0,6,0,0">
+                                                            <TextBlock FontSize="9" FontWeight="Bold" Text="Motivo" />
+                                                            <TextBlock Margin="0,2,0,0" FontSize="9" TextWrapping="Wrap" Text="{Binding Reason}" />
+                                                            <TextBlock Margin="0,6,0,0" FontSize="9" FontWeight="Bold" Text="Arquivo principal" />
+                                                            <TextBlock Margin="0,2,0,0" FontSize="9" TextWrapping="Wrap" Text="{Binding OriginalPath}" />
+                                                            <TextBlock Margin="0,6,0,0" FontSize="9" FontWeight="Bold" Text="Cópia utilizada" />
+                                                            <TextBlock Margin="0,2,0,0" FontSize="9" TextWrapping="Wrap" Text="{Binding BackupPath}" />
+                                                        </StackPanel>
+                                                    </Expander>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </ScrollViewer>
+            </Grid>
+
+            <Grid x:Name="AccessValidationView" Grid.Row="2" Visibility="Collapsed">
+                <Border Style="{StaticResource CardStyle}" Padding="18">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock FontSize="18" FontWeight="Bold" Text="Relatório de validações de acesso" />
+                                <TextBlock Margin="0,5,0,0" FontSize="11" Foreground="{StaticResource MutedText}"
+                                           TextWrapping="Wrap"
+                                           Text="Ocorrências de autorização do GOV.BR e do CNPJ da Coopertral. Esta área é exclusiva do administrador." />
+                                <TextBlock x:Name="AccessValidationLastRefreshText" Margin="0,7,0,0" FontSize="10"
+                                           Foreground="{StaticResource MutedText}" Text="Aguardando atualização" />
+                            </StackPanel>
+                            <Button x:Name="RefreshAccessValidationButton" Grid.Column="1" MinWidth="145"
+                                    VerticalAlignment="Top" Style="{StaticResource CompactActionButtonStyle}"
+                                    Click="RefreshAccessValidationButton_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Margin="0,0,7,0" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE72C;" />
+                                    <TextBlock FontSize="10" FontWeight="Bold" Text="ATUALIZAR" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+
+                        <Border Grid.Row="1" Margin="0,14,0,12" Padding="12,9"
+                                Background="#F7F7F3" BorderBrush="{StaticResource LineBrush}"
+                                BorderThickness="1" CornerRadius="8">
+                            <TextBlock x:Name="AccessValidationSummaryText" FontSize="10"
+                                       Foreground="{StaticResource MutedText}" TextWrapping="Wrap"
+                                       Text="Nenhuma falha de validação registrada." />
+                        </Border>
+
+                        <Grid Grid.Row="2">
+                            <ListBox x:Name="AccessValidationList" BorderThickness="0" Background="Transparent"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                     ScrollViewer.VerticalScrollBarVisibility="Auto">
+                                <ListBox.ItemContainerStyle>
+                                    <Style TargetType="ListBoxItem">
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        <Setter Property="Padding" Value="0" />
+                                        <Setter Property="Margin" Value="0" />
+                                        <Setter Property="Background" Value="Transparent" />
+                                        <Setter Property="BorderThickness" Value="0" />
+                                    </Style>
+                                </ListBox.ItemContainerStyle>
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Margin="0,0,0,7" Padding="13,10" Background="White"
+                                                BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="8"
+                                                ToolTip="{Binding Message}">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="96" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <Border Margin="0,0,12,0" Padding="8,4" VerticalAlignment="Top"
+                                                        Background="#FBE8E7" CornerRadius="9">
+                                                    <TextBlock HorizontalAlignment="Center" FontSize="9" FontWeight="Bold"
+                                                               Foreground="{StaticResource DangerBrush}" Text="ERRO" />
+                                                </Border>
+                                                <StackPanel Grid.Column="1">
+                                                    <TextBlock FontSize="12" FontWeight="Bold" Text="{Binding Title}" />
+                                                    <TextBlock Margin="0,2,0,0" FontSize="9"
+                                                               Foreground="{StaticResource MutedText}" TextWrapping="Wrap">
+                                                        <Run Text="{Binding TypeLabel, Mode=OneWay}" /><Run Text="  •  " />
+                                                        <Run Text="{Binding TimeLabel, Mode=OneWay}" /><Run Text="  •  " />
+                                                        <Run Text="{Binding UserLabel, Mode=OneWay}" />
+                                                    </TextBlock>
+                                                    <Expander Margin="0,4,0,0" Header="Detalhes" FontSize="10"
+                                                              Foreground="{StaticResource MutedText}">
+                                                        <StackPanel Margin="0,5,0,2">
+                                                            <TextBlock FontSize="10" TextWrapping="Wrap" Text="{Binding Message}" />
+                                                            <TextBlock Margin="0,5,0,0" FontSize="9"
+                                                                       Foreground="{StaticResource MutedText}"
+                                                                       TextWrapping="Wrap" Text="{Binding OriginLabel}" />
+                                                        </StackPanel>
+                                                    </Expander>
+                                                </StackPanel>
+                                                <Border Grid.Column="2" Margin="12,0,0,0" Padding="7,3"
+                                                        VerticalAlignment="Top" CornerRadius="8">
+                                                    <Border.Style>
+                                                        <Style TargetType="Border">
+                                                            <Setter Property="Background" Value="#ECEDE8" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsNew}" Value="True">
+                                                                    <Setter Property="Background" Value="#FFF1B8" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Border.Style>
+                                                    <TextBlock FontSize="9" FontWeight="Bold" Text="{Binding StatusLabel}" />
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                            <TextBlock x:Name="AccessValidationEmptyText" HorizontalAlignment="Center"
+                                       VerticalAlignment="Center" FontSize="11"
+                                       Foreground="{StaticResource SuccessBrush}"
+                                       Text="Nenhuma falha de validação foi registrada." />
+                        </Grid>
+                    </Grid>
+                </Border>
             </Grid>
 
             <local:QuickVehicleCatalogView x:Name="QuickVehicleCatalogPanel"

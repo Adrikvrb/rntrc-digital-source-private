@@ -23,6 +23,10 @@ Falhas aparecem imediatamente no quadro de andamento e também entram no histór
 
 O formato utilizado é CSV UTF-8, com uma linha por ocorrência. É mais compacto que criar um arquivo JSON para cada operação e continua legível no Excel. Cada computador escreve somente no seu próprio arquivo mensal, enquanto o aplicativo reúne os arquivos e mostra as 500 ocorrências mais recentes.
 
+Os arquivos operacionais possuem proteção automática. Antes de substituir uma fotografia atual da frota ou dos cooperados, o aplicativo guarda a versão anterior em uma subpasta `Backups`; históricos acrescentados continuamente recebem uma cópia diária. São mantidas as 20 versões mais recentes de cada arquivo e, se o arquivo ativo estiver ilegível, a leitura tenta a cópia válida mais recente. Arquivos de eventos com 5.000 registros continuam em `parte-002`, `parte-003` e assim por diante, sem apagar as partes anteriores. O administrador pode acompanhar o espaço ocupado por essas cópias na tela **Banco de dados**.
+
+Quando uma cópia de segurança precisa ser usada, o aplicativo registra um incidente local e compartilhado, alerta a sessão administradora e mostra um contador no menu **Banco de dados**. O detalhe informa o arquivo afetado, o backup utilizado, o intervalo que deve ser conferido e, em arquivos por linhas, quantas linhas ficaram ilegíveis. Em fotografias JSON totalmente corrompidas não é possível garantir uma quantidade exata; nesse caso, a tela informa quantos registros existiam na última cópia válida. A confirmação de análise do administrador também fica registrada, sem apagar o incidente.
+
 Para ativar o compartilhamento:
 
 1. crie no OneDrive do responsável a pasta `Coopertral - Histórico RNTRC`;

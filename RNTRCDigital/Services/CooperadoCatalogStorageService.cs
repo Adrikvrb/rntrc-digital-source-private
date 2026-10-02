@@ -47,6 +47,64 @@ internal sealed class CooperadoCatalogStorageService
         }
     }
 
+    public async Task<CooperadoCatalogSnapshot?> LoadOrCreateQuickCatalogSeedAsync(
+        CooperadoCatalogSnapshot? initialAnttSnapshot,
+        CancellationToken cancellationToken = default)
+    {
+        await StorageGate.WaitAsync(cancellationToken);
+        try
+        {
+            _historyStorageService.RefreshSharedConnection();
+            var sharedPath = GetSharedQuickCatalogSeedPath();
+            var localPath = GetLocalQuickCatalogSeedPath();
+            var sharedSeed = ReadSnapshot(sharedPath, "Carga inicial do cadastro rápido de cooperados");
+            var localSeed = ReadSnapshot(localPath, "Carga inicial do cadastro rápido de cooperados");
+            var seed = sharedSeed ?? localSeed;
+
+            if (seed is null && initialAnttSnapshot is { Items.Count: > 0 })
+            {
+                seed = initialAnttSnapshot with
+                {
+                    Items = initialAnttSnapshot.Items
+                        .Where(item =>
+                            CooperadoRequest.IsValidDocument(item.Document) &&
+                            !string.IsNullOrWhiteSpace(item.Name))
+                        .GroupBy(item => CooperadoRequest.Digits(item.Document), StringComparer.Ordinal)
+                        .Select(group => group.First() with
+                        {
+                            Document = CooperadoRequest.Digits(group.First().Document),
+                            Name = group.First().Name.Trim()
+                        })
+                        .OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+                        .ThenBy(item => item.Document, StringComparer.Ordinal)
+                        .ToArray()
+                };
+            }
+
+            if (seed is null || seed.Items.Count == 0)
+            {
+                return null;
+            }
+
+            if (sharedPath is not null &&
+                (sharedSeed is null || !SameSnapshot(sharedSeed, seed)))
+            {
+                await Task.Run(() => WriteJsonAtomically(sharedPath, seed), cancellationToken);
+            }
+
+            if (localSeed is null || !SameSnapshot(localSeed, seed))
+            {
+                await Task.Run(() => WriteJsonAtomically(localPath, seed), cancellationToken);
+            }
+
+            return seed;
+        }
+        finally
+        {
+            StorageGate.Release();
+        }
+    }
+
     public async Task<CooperadoCatalogSaveResult> SaveAsync(
         IReadOnlyList<CooperadoCatalogEntry> items,
         string govUserName,
@@ -124,6 +182,9 @@ internal sealed class CooperadoCatalogStorageService
     private string GetLocalSnapshotPath() =>
         Path.Combine(_localRoot, "cooperados-atual.json");
 
+    private string GetLocalQuickCatalogSeedPath() =>
+        Path.Combine(_localRoot, "cadastro-rapido-inicial.json");
+
     private string? GetSharedSnapshotPath() =>
         _historyStorageService.SharedRoot is null
             ? null
@@ -132,32 +193,80 @@ internal sealed class CooperadoCatalogStorageService
                 "BaseCooperados",
                 "cooperados-atual.json");
 
+    private string? GetSharedQuickCatalogSeedPath() =>
+        _historyStorageService.SharedRoot is null
+            ? null
+            : Path.Combine(
+                _historyStorageService.SharedRoot,
+                "BaseCooperados",
+                "cadastro-rapido-inicial.json");
+
     private string? GetSharedChangesPath() =>
         _historyStorageService.SharedRoot is null
             ? null
             : Path.Combine(
                 _historyStorageService.SharedRoot,
                 "BaseCooperados",
-                "alteracoes-cooperados.jsonl");
+                $"alteracoes-cooperados_{SanitizeFileName(Environment.MachineName)}_" +
+                $"{_historyStorageService.DeviceId[..8]}.jsonl");
 
-    private static CooperadoCatalogSnapshot? ReadSnapshot(string? path)
+    private CooperadoCatalogSnapshot? ReadSnapshot(
+        string? path,
+        string storageLabel = "Base vinculada de cooperados")
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             return null;
         }
 
-        try
+        var activeFailure = File.Exists(path)
+            ? "A fotografia principal dos cooperados não contém registros válidos."
+            : "A fotografia principal dos cooperados não foi encontrada.";
+        foreach (var candidate in DurableStorageFile.EnumerateRecoveryCandidates(path))
         {
-            return JsonSerializer.Deserialize<CooperadoCatalogSnapshot>(
-                File.ReadAllText(path),
-                JsonOptions);
+            var candidateIsOriginal = string.Equals(candidate, path, StringComparison.OrdinalIgnoreCase);
+            try
+            {
+                var snapshot = JsonSerializer.Deserialize<CooperadoCatalogSnapshot>(
+                    File.ReadAllText(candidate),
+                    JsonOptions);
+                if (snapshot is { Items.Count: > 0 })
+                {
+                    if (candidateIsOriginal)
+                    {
+                        DurableStorageFile.PreserveCurrentVersion(path);
+                    }
+                    else
+                    {
+                        _historyStorageService.ReportStorageRecovery(
+                            storageLabel,
+                            path,
+                            candidate,
+                            null,
+                            snapshot.Items.Count,
+                            null,
+                            activeFailure);
+                        DurableStorageFile.TryRestoreTextFromBackup(path, candidate);
+                    }
+                    return snapshot;
+                }
+                if (candidateIsOriginal)
+                    activeFailure = "A fotografia principal dos cooperados está vazia ou incompleta.";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                if (candidateIsOriginal)
+                    activeFailure = "A fotografia principal dos cooperados não pôde ser interpretada: " + ex.Message;
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return null;
-        }
+        return null;
     }
+
+    private static bool SameSnapshot(
+        CooperadoCatalogSnapshot first,
+        CooperadoCatalogSnapshot second) =>
+        first.CapturedAtUtc == second.CapturedAtUtc &&
+        first.Items.SequenceEqual(second.Items);
 
     private static CooperadoCatalogSnapshot? Newest(
         CooperadoCatalogSnapshot? first,
@@ -230,32 +339,10 @@ internal sealed class CooperadoCatalogStorageService
 
     private static void WriteJsonAtomically<T>(string path, T value)
     {
-        var directory = Path.GetDirectoryName(path) ??
-            throw new InvalidOperationException("Diretório da base de cooperados não identificado.");
-        Directory.CreateDirectory(directory);
-        var temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            File.WriteAllText(
-                temporaryPath,
-                JsonSerializer.Serialize(value, JsonOptions),
-                new UTF8Encoding(false));
-            File.Move(temporaryPath, path, overwrite: true);
-        }
-        finally
-        {
-            try
-            {
-                if (File.Exists(temporaryPath))
-                {
-                    File.Delete(temporaryPath);
-                }
-            }
-            catch
-            {
-                // Um temporário abandonado não substitui a fotografia válida anterior.
-            }
-        }
+        DurableStorageFile.WriteTextAtomically(
+            path,
+            JsonSerializer.Serialize(value, JsonOptions),
+            new UTF8Encoding(false));
     }
 
     private static void AppendChanges(
@@ -268,26 +355,34 @@ internal sealed class CooperadoCatalogStorageService
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var content = string.Join(
-            Environment.NewLine,
-            changes.Select(change => JsonSerializer.Serialize(change, JsonOptions))) +
-            Environment.NewLine;
-        for (var attempt = 1; attempt <= 4; attempt++)
+        foreach (var changeBatch in changes.Chunk(DurableStorageFile.MaximumDataLinesPerFile))
         {
-            try
+            var segmentPath = DurableStorageFile.GetWritableSegmentPath(
+                path,
+                hasHeader: false,
+                requiredDataLines: changeBatch.Length);
+            var content = string.Join(
+                Environment.NewLine,
+                changeBatch.Select(change => JsonSerializer.Serialize(change, JsonOptions))) +
+                Environment.NewLine;
+            for (var attempt = 1; attempt <= 4; attempt++)
             {
-                using var stream = new FileStream(
-                    path,
-                    FileMode.Append,
-                    FileAccess.Write,
-                    FileShare.Read);
-                using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-                writer.Write(content);
-                return;
-            }
-            catch (IOException) when (attempt < 4)
-            {
-                Thread.Sleep(200 * attempt);
+                try
+                {
+                    DurableStorageFile.PrepareForAppend(segmentPath);
+                    using var stream = new FileStream(
+                        segmentPath,
+                        FileMode.Append,
+                        FileAccess.Write,
+                        FileShare.Read);
+                    using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+                    writer.Write(content);
+                    break;
+                }
+                catch (IOException) when (attempt < 4)
+                {
+                    Thread.Sleep(200 * attempt);
+                }
             }
         }
     }
@@ -304,4 +399,13 @@ internal sealed class CooperadoCatalogStorageService
         int Removed,
         int Changed,
         IReadOnlyList<CooperadoCatalogChange> Changes);
+
+    private static string SanitizeFileName(string value)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var sanitized = new string(value
+            .Select(character => invalid.Contains(character) ? '_' : character)
+            .ToArray()).Trim();
+        return string.IsNullOrWhiteSpace(sanitized) ? "computador" : sanitized;
+    }
 }

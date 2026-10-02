@@ -23,6 +23,7 @@ internal sealed class HistoryStorageService
     private static readonly SemaphoreSlim OneDriveStartGate = new(1, 1);
     private readonly string _localRoot;
     private readonly string _deviceId;
+    private readonly StorageRecoveryIncidentService _recoveryIncidentService;
 
     public HistoryStorageService()
     {
@@ -33,10 +34,20 @@ internal sealed class HistoryStorageService
         _localRoot = Path.Combine(appDataRoot, "HistoricoLocal");
         Directory.CreateDirectory(_localRoot);
         _deviceId = LoadOrCreateDeviceId(appDataRoot);
+        _ = OneDriveNotificationPreferenceService
+            .TryDisableSharedItemActivityNotifications(out _);
         SharedRoot = FindSharedRoot();
+        _recoveryIncidentService = new StorageRecoveryIncidentService(
+            appDataRoot,
+            _deviceId,
+            () => SharedRoot);
+        _recoveryIncidentService.IncidentReported += incident =>
+            StorageRecoveryIncidentReported?.Invoke(incident);
     }
 
     public string? SharedRoot { get; private set; }
+
+    public event Action<StorageRecoveryIncident>? StorageRecoveryIncidentReported;
 
     public bool IsShared => SharedRoot is not null;
 
@@ -48,9 +59,39 @@ internal sealed class HistoryStorageService
 
     public bool RefreshSharedConnection()
     {
+        // A conta pode ter sido configurada depois que o aplicativo foi aberto.
+        _ = OneDriveNotificationPreferenceService
+            .TryDisableSharedItemActivityNotifications(out _);
         SharedRoot = FindSharedRoot();
         return IsShared;
     }
+
+    public Task<IReadOnlyList<StorageRecoveryIncident>> LoadRecoveryIncidentsAsync(
+        CancellationToken cancellationToken = default) =>
+        _recoveryIncidentService.LoadAsync(cancellationToken);
+
+    public Task AcknowledgeRecoveryIncidentsAsync(
+        IEnumerable<string> incidentIds,
+        string acknowledgedBy,
+        CancellationToken cancellationToken = default) =>
+        _recoveryIncidentService.AcknowledgeAsync(incidentIds, acknowledgedBy, cancellationToken);
+
+    internal void ReportStorageRecovery(
+        string category,
+        string originalPath,
+        string backupPath,
+        int? activeReadableRecords,
+        int? backupRecords,
+        int? damagedRecords,
+        string reason) =>
+        _recoveryIncidentService.Report(
+            category,
+            originalPath,
+            backupPath,
+            activeReadableRecords,
+            backupRecords,
+            damagedRecords,
+            reason);
 
     public async Task<SharedDatabaseStorageInfo> GetSharedDatabaseStorageInfoAsync(
         CancellationToken cancellationToken = default)
@@ -71,6 +112,8 @@ internal sealed class HistoryStorageService
                 0,
                 0,
                 0,
+                0,
+                0,
                 null,
                 "A pasta compartilhada não foi encontrada neste computador.");
         }
@@ -83,6 +126,8 @@ internal sealed class HistoryStorageService
             var historyBytes = 0L;
             var controlFileCount = 0;
             var controlBytes = 0L;
+            var backupFileCount = 0;
+            var backupBytes = 0L;
             var otherFileCount = 0;
             var otherBytes = 0L;
             DateTime? latestWriteUtc = null;
@@ -122,7 +167,14 @@ internal sealed class HistoryStorageService
                     }
 
                     var relativePath = Path.GetRelativePath(sharedRoot, path);
-                    if (relativePath.StartsWith(
+                    if (Path.GetExtension(path).Equals(".bak", StringComparison.OrdinalIgnoreCase) ||
+                        relativePath.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                            .Contains("Backups", StringComparer.OrdinalIgnoreCase))
+                    {
+                        backupFileCount++;
+                        backupBytes += file.Length;
+                    }
+                    else if (relativePath.StartsWith(
                             $"CadastroVeiculos{Path.DirectorySeparatorChar}",
                             StringComparison.OrdinalIgnoreCase))
                     {
@@ -158,6 +210,8 @@ internal sealed class HistoryStorageService
                     historyBytes,
                     controlFileCount,
                     controlBytes,
+                    backupFileCount,
+                    backupBytes,
                     otherFileCount,
                     otherBytes,
                     latestWriteUtc,
@@ -175,6 +229,8 @@ internal sealed class HistoryStorageService
                     historyBytes,
                     controlFileCount,
                     controlBytes,
+                    backupFileCount,
+                    backupBytes,
                     otherFileCount,
                     otherBytes,
                     latestWriteUtc,
@@ -506,10 +562,13 @@ internal sealed class HistoryStorageService
 
         var computer = SanitizeFileName(record.ComputerName);
         var fileName = $"{record.CreatedAt:yyyy-MM}_{computer}_{_deviceId[..8]}_v2.csv";
-        var path = Path.Combine(directory, fileName);
+        var path = DurableStorageFile.GetWritableSegmentPath(
+            Path.Combine(directory, fileName),
+            hasHeader: true);
         var writeHeader = !File.Exists(path) || new FileInfo(path).Length == 0;
         var encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
+        DurableStorageFile.PrepareForAppend(path);
         using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
         using var writer = new StreamWriter(stream, encoding);
         if (writeHeader)
@@ -532,7 +591,7 @@ internal sealed class HistoryStorageService
         }.Select(EscapeCsv)));
     }
 
-    private static void ReadAllRecords(
+    private void ReadAllRecords(
         string root,
         IDictionary<string, OperationRecord> records,
         DateTime? month = null,
@@ -552,7 +611,10 @@ internal sealed class HistoryStorageService
         IEnumerable<string> files;
         try
         {
-            files = Directory.EnumerateFiles(searchRoot, "*.csv", SearchOption.AllDirectories).ToArray();
+            files = DurableStorageFile.EnumerateRecoverableFiles(
+                searchRoot,
+                "*.csv",
+                SearchOption.AllDirectories);
         }
         catch (IOException)
         {
@@ -565,46 +627,84 @@ internal sealed class HistoryStorageService
 
         foreach (var file in files)
         {
-            try
+            int? activeReadableRecords = File.Exists(file) ? 0 : null;
+            int? activeDamagedRecords = null;
+            var activeFailure = File.Exists(file)
+                ? "O arquivo principal não contém registros válidos."
+                : "O arquivo principal não foi encontrado.";
+            foreach (var candidate in DurableStorageFile.EnumerateRecoveryCandidates(file))
             {
-                foreach (var line in File.ReadLines(file, Encoding.UTF8).Skip(1))
+                var validLines = 0;
+                var invalidLines = 0;
+                var candidateIsOriginal = string.Equals(
+                    candidate, file, StringComparison.OrdinalIgnoreCase);
+                try
                 {
-                    var fields = ParseCsvLine(line);
-                    if ((fields.Count != 9 && fields.Count != Header.Length) ||
-                        string.IsNullOrWhiteSpace(fields[0]) ||
-                        !DateTime.TryParse(fields[1], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var createdAt) ||
-                        !Enum.TryParse<OperationStatus>(fields[7], ignoreCase: true, out var status))
+                    foreach (var line in File.ReadLines(candidate, Encoding.UTF8).Skip(1))
                     {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        var fields = ParseCsvLine(line);
+                        if ((fields.Count != 9 && fields.Count != Header.Length) ||
+                            string.IsNullOrWhiteSpace(fields[0]) ||
+                            !DateTime.TryParse(fields[1], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var createdAt) ||
+                            !Enum.TryParse<OperationStatus>(fields[7], ignoreCase: true, out var status))
+                        {
+                            invalidLines++;
+                            continue;
+                        }
+
+                        validLines++;
+                        if (createdAt.Date < HistoryStartDate)
+                        {
+                            continue;
+                        }
+
+                        if (!string.IsNullOrEmpty(normalizedVehicleQuery) &&
+                            !NormalizeVehicleSearch(fields[4]).Contains(normalizedVehicleQuery, StringComparison.Ordinal) &&
+                            !NormalizeVehicleSearch(fields[5]).Contains(normalizedVehicleQuery, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        records[fields[0]] = new OperationRecord(
+                            fields[4], fields[6], createdAt, status,
+                            string.IsNullOrWhiteSpace(fields[8]) ? null : fields[8],
+                            fields[5], fields[0], fields[2], fields[3],
+                            fields.Count > 9 ? fields[9] : string.Empty);
+                    }
+
+                    if (candidateIsOriginal)
+                    {
+                        activeReadableRecords = validLines;
+                        activeDamagedRecords = invalidLines > 0 ? invalidLines : null;
+                        if (invalidLines == 0 && (validLines > 0 || new FileInfo(candidate).Length == 0))
+                        {
+                            DurableStorageFile.PreserveCurrentVersion(file);
+                            break;
+                        }
+                        activeFailure = invalidLines > 0
+                            ? $"O arquivo principal contém {invalidLines:N0} linha(s) ilegível(is)."
+                            : "O arquivo principal não contém registros válidos.";
                         continue;
                     }
 
-                    if (createdAt.Date < HistoryStartDate)
-                    {
-                        continue;
-                    }
-
-                    if (!string.IsNullOrEmpty(normalizedVehicleQuery) &&
-                        !NormalizeVehicleSearch(fields[4]).Contains(normalizedVehicleQuery, StringComparison.Ordinal) &&
-                        !NormalizeVehicleSearch(fields[5]).Contains(normalizedVehicleQuery, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-
-                    records[fields[0]] = new OperationRecord(
-                        fields[4], fields[6], createdAt, status,
-                        string.IsNullOrWhiteSpace(fields[8]) ? null : fields[8],
-                        fields[5], fields[0], fields[2], fields[3],
-                        fields.Count > 9 ? fields[9] : string.Empty);
+                    if (invalidLines > 0 || validLines == 0) continue;
+                    DurableStorageFile.MarkRecoveryRequired(file);
+                    ReportStorageRecovery(
+                        "Histórico de operações",
+                        file,
+                        candidate,
+                        activeReadableRecords,
+                        validLines,
+                        activeDamagedRecords,
+                        activeFailure);
+                    break;
                 }
-            }
-            catch (IOException)
-            {
-                // O OneDrive pode estar substituindo o arquivo durante a leitura.
-                // A próxima atualização do histórico tentará novamente.
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // Mantém o aplicativo operacional caso a pasta esteja temporariamente indisponível.
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (candidateIsOriginal)
+                        activeFailure = "O arquivo principal não pôde ser lido: " + ex.Message;
+                }
             }
         }
     }
@@ -760,6 +860,8 @@ internal sealed record SharedDatabaseStorageInfo(
     long HistoryBytes,
     int ControlFileCount,
     long ControlBytes,
+    int BackupFileCount,
+    long BackupBytes,
     int OtherFileCount,
     long OtherBytes,
     DateTime? LatestWriteUtc,

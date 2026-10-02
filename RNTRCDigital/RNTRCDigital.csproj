@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -11,7 +11,7 @@
     <AssemblyName>Coopertral.RNTRCDigital</AssemblyName>
     <RootNamespace>RNTRCDigital</RootNamespace>
     <StartupObject>RNTRCDigital.Program</StartupObject>
-    <Version>1.0.110</Version>
+    <Version>1.0.117</Version>
   </PropertyGroup>
 
   <ItemGroup>

@@ -9,6 +9,7 @@ public partial class StartupWindow : Window
     private readonly InstallationRepairService _repairService = new();
     private bool _isChecking;
     private bool _isRepairing;
+    private bool _updateReadyForManualInstall;
     private bool _authenticationStarted;
     private bool _mainWindowOpened;
     private RntrcPortalWindow? _loginWindow;
@@ -34,6 +35,8 @@ public partial class StartupWindow : Window
         }
 
         _isChecking = true;
+        _updateReadyForManualInstall = false;
+        ConfigureRecoveryActions(updateReady: false);
         RecoveryButtons.Visibility = Visibility.Collapsed;
         UpdateProgress.IsIndeterminate = true;
         UpdateProgress.Value = 0;
@@ -54,13 +57,7 @@ public partial class StartupWindow : Window
             switch (result.Status)
             {
                 case AppUpdateStatus.ReadyToRestart:
-                    UpdateProgress.IsIndeterminate = false;
-                    UpdateProgress.Value = 100;
-                    StatusText.Text = $"Instalando a versão {result.Version}...";
-                    DetailText.Text = "O aplicativo será reaberto automaticamente.";
-                    await Task.Delay(450);
-                    _updateService.ApplyAndRestart();
-                    Application.Current.Shutdown();
+                    ShowReadyToInstall(result.Version);
                     return;
 
                 case AppUpdateStatus.UpToDate:
@@ -103,6 +100,8 @@ public partial class StartupWindow : Window
 
     private void ShowRecovery(string message)
     {
+        _updateReadyForManualInstall = false;
+        ConfigureRecoveryActions(updateReady: false);
         UpdateProgress.IsIndeterminate = false;
         UpdateProgress.Value = 0;
         StatusText.Text = "Não foi possível confirmar a versão";
@@ -111,9 +110,62 @@ public partial class StartupWindow : Window
         RecoveryButtons.Visibility = Visibility.Visible;
     }
 
+    private void ShowReadyToInstall(string? version)
+    {
+        _updateReadyForManualInstall = true;
+        ConfigureRecoveryActions(updateReady: true);
+        UpdateProgress.IsIndeterminate = false;
+        UpdateProgress.Value = 100;
+        StatusText.Text = string.IsNullOrWhiteSpace(version)
+            ? "Atualização pronta para instalar"
+            : $"Versão {version} pronta para instalar";
+        DetailText.Text =
+            "Escolha INSTALAR AGORA para reiniciar e atualizar. " +
+            "A instalação não será iniciada sem o seu clique.";
+        RecoveryButtons.Visibility = Visibility.Visible;
+    }
+
+    private void ConfigureRecoveryActions(bool updateReady)
+    {
+        RepairInstallationButton.Visibility = updateReady
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        RetryButton.Width = updateReady ? 116 : 104;
+        RetryButton.Content = updateReady ? "INSTALAR AGORA" : "TENTAR DE NOVO";
+    }
+
     private async void Retry_Click(object sender, RoutedEventArgs e)
     {
+        if (_updateReadyForManualInstall)
+        {
+            ApplyReadyUpdate();
+            return;
+        }
+
         await CheckForUpdatesAsync();
+    }
+
+    private void ApplyReadyUpdate()
+    {
+        if (_isChecking || _isRepairing || !_updateReadyForManualInstall)
+        {
+            return;
+        }
+
+        RecoveryButtons.IsEnabled = false;
+        StatusText.Text = "Instalando a atualização...";
+        DetailText.Text = "O aplicativo será fechado e reaberto automaticamente.";
+        try
+        {
+            _updateService.ApplyAndRestart();
+            Application.Current.Shutdown();
+        }
+        catch (Exception ex)
+        {
+            RecoveryButtons.IsEnabled = true;
+            ShowRecovery(
+                "Não foi possível instalar a atualização: " + ex.Message);
+        }
     }
 
     private async void RepairInstallation_Click(object sender, RoutedEventArgs e)

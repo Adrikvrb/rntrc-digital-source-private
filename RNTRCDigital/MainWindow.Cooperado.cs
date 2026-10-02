@@ -70,7 +70,7 @@ public partial class MainWindow
         QuickCatalogMenuPopup.IsOpen = false;
         ShowOperationView();
         SetMainSectionHeading("Cadastro rápido de cooperados",
-            "Use cooperados de inclusões confirmadas salvos para preparar uma nova operação.");
+            "Use a carga inicial importada da ANTT e as alterações confirmadas para preparar uma nova operação.");
         OperationView.Visibility = Visibility.Collapsed;
         OperationNavButton.Style = (Style)FindResource("NavButtonStyle");
         QuickVehicleCatalogNavButton.Style = (Style)FindResource("NavButtonActiveStyle");

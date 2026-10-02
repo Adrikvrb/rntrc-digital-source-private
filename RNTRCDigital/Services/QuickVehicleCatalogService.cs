@@ -87,7 +87,8 @@ internal sealed class QuickVehicleCatalogService
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 _historyStorageService.RefreshSharedConnection();
-                var snapshot = LoadFleetSnapshot(_historyStorageService.SharedRoot);
+                var snapshot = new FleetExtractAuditService(_historyStorageService)
+                    .LoadLatestAvailableSnapshot();
                 return BuildCatalog(snapshot, [], []);
             }, cancellationToken);
         }
@@ -210,40 +211,6 @@ internal sealed class QuickVehicleCatalogService
             {
                 break;
             }
-        }
-    }
-
-    private StoredFleetSnapshot? LoadFleetSnapshot(string? sharedRoot)
-    {
-        var sharedPath = sharedRoot is null
-            ? null
-            : Path.Combine(sharedRoot, "Controle", "AuditoriaFrota", "frota-atual.json");
-        var localPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Coopertral",
-            "RNTRCDigital",
-            "AuditoriaFrota",
-            "frota-atual.json");
-        return TryLoadSnapshot(sharedPath) ?? TryLoadSnapshot(localPath);
-    }
-
-    private static StoredFleetSnapshot? TryLoadSnapshot(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-        {
-            return null;
-        }
-
-        try
-        {
-            var snapshot = JsonSerializer.Deserialize<StoredFleetSnapshot>(
-                File.ReadAllText(path),
-                JsonOptions);
-            return snapshot is { Vehicles.Count: > 0 } ? snapshot : null;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return null;
         }
     }
 
@@ -376,8 +343,11 @@ internal sealed class QuickVehicleCatalogService
         var deviceSuffix = catalogEvent.DeviceId.Length >= 8
             ? catalogEvent.DeviceId[..8]
             : catalogEvent.DeviceId;
-        var path = Path.Combine(root, $"cadastro_{computer}_{deviceSuffix}.csv");
+        var path = DurableStorageFile.GetWritableSegmentPath(
+            Path.Combine(root, $"cadastro_{computer}_{deviceSuffix}.csv"),
+            hasHeader: true);
         var writeHeader = !File.Exists(path) || new FileInfo(path).Length == 0;
+        DurableStorageFile.PrepareForAppend(path);
         using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
         using var writer = new StreamWriter(stream, new UTF8Encoding(false));
         if (writeHeader)
@@ -401,10 +371,10 @@ internal sealed class QuickVehicleCatalogService
         }.Select(EscapeCsv)));
     }
 
-    private static Dictionary<string, QuickVehicleCatalogEvent> ReadEvents(string root) =>
+    private Dictionary<string, QuickVehicleCatalogEvent> ReadEvents(string root) =>
         ReadEvents(root, new Dictionary<string, QuickVehicleCatalogEvent>(StringComparer.OrdinalIgnoreCase));
 
-    private static Dictionary<string, QuickVehicleCatalogEvent> ReadEvents(
+    private Dictionary<string, QuickVehicleCatalogEvent> ReadEvents(
         string root,
         Dictionary<string, QuickVehicleCatalogEvent> events)
     {
@@ -416,7 +386,10 @@ internal sealed class QuickVehicleCatalogService
         string[] files;
         try
         {
-            files = Directory.EnumerateFiles(root, "*.csv", SearchOption.TopDirectoryOnly).ToArray();
+            files = DurableStorageFile.EnumerateRecoverableFiles(
+                root,
+                "*.csv",
+                SearchOption.TopDirectoryOnly).ToArray();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -425,27 +398,70 @@ internal sealed class QuickVehicleCatalogService
 
         foreach (var path in files)
         {
-            try
+            int? activeReadableRecords = File.Exists(path) ? 0 : null;
+            int? activeDamagedRecords = null;
+            var activeFailure = File.Exists(path)
+                ? "O arquivo principal do cadastro rápido não contém registros válidos."
+                : "O arquivo principal do cadastro rápido não foi encontrado.";
+            foreach (var candidate in DurableStorageFile.EnumerateRecoveryCandidates(path))
             {
-                foreach (var line in File.ReadLines(path, Encoding.UTF8).Skip(1))
+                var validLines = 0;
+                var invalidLines = 0;
+                var candidateIsOriginal = string.Equals(
+                    candidate, path, StringComparison.OrdinalIgnoreCase);
+                try
                 {
-                    var fields = ParseCsvLine(line);
-                    if (fields.Count != Header.Length ||
-                        string.IsNullOrWhiteSpace(fields[0]) ||
-                        !DateTime.TryParse(fields[1], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var createdAt) ||
-                        !Enum.TryParse<QuickVehicleCatalogAction>(fields[6], true, out var action))
+                    foreach (var line in File.ReadLines(candidate, Encoding.UTF8).Skip(1))
                     {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        var fields = ParseCsvLine(line);
+                        if (fields.Count != Header.Length ||
+                            string.IsNullOrWhiteSpace(fields[0]) ||
+                            !DateTime.TryParse(fields[1], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var createdAt) ||
+                            !Enum.TryParse<QuickVehicleCatalogAction>(fields[6], true, out var action))
+                        {
+                            invalidLines++;
+                            continue;
+                        }
+
+                        validLines++;
+                        events[fields[0]] = new QuickVehicleCatalogEvent(
+                            fields[0], createdAt, fields[2], fields[3], fields[4], fields[5],
+                            action, fields[7], fields[8], fields[9], fields[10]);
+                    }
+
+                    if (candidateIsOriginal)
+                    {
+                        activeReadableRecords = validLines;
+                        activeDamagedRecords = invalidLines > 0 ? invalidLines : null;
+                        if (invalidLines == 0 && (validLines > 0 || new FileInfo(candidate).Length == 0))
+                        {
+                            DurableStorageFile.PreserveCurrentVersion(path);
+                            break;
+                        }
+                        activeFailure = invalidLines > 0
+                            ? $"O arquivo principal do cadastro rápido contém {invalidLines:N0} linha(s) ilegível(is)."
+                            : "O arquivo principal do cadastro rápido não contém registros válidos.";
                         continue;
                     }
 
-                    events[fields[0]] = new QuickVehicleCatalogEvent(
-                        fields[0], createdAt, fields[2], fields[3], fields[4], fields[5],
-                        action, fields[7], fields[8], fields[9], fields[10]);
+                    if (invalidLines > 0 || validLines == 0) continue;
+                    DurableStorageFile.MarkRecoveryRequired(path);
+                    _historyStorageService.ReportStorageRecovery(
+                        "Cadastro rápido de placas",
+                        path,
+                        candidate,
+                        activeReadableRecords,
+                        validLines,
+                        activeDamagedRecords,
+                        activeFailure);
+                    break;
                 }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Outro computador pode estar terminando de sincronizar este arquivo.
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (candidateIsOriginal)
+                        activeFailure = "O arquivo principal do cadastro rápido não pôde ser lido: " + ex.Message;
+                }
             }
         }
 

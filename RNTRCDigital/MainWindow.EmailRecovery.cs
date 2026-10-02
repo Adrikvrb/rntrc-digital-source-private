@@ -91,8 +91,9 @@ public partial class MainWindow
         if (result.AttachmentIncluded && pending.FleetSnapshot is not null && !pending.FleetSnapshotCommitted)
         {
             var auditService = new FleetExtractAuditService(_historyStorageService);
-            detail += " " + await auditService.CommitAsync(pending.FleetSnapshot);
-            pending.FleetSnapshotCommitted = true;
+            var commit = await auditService.CommitDetailedAsync(pending.FleetSnapshot);
+            detail += " " + commit.Message;
+            pending.FleetSnapshotCommitted = commit.SharedSynchronized;
             _emailDeliveryStore.Save(pending);
         }
         detail += " " + ConfirmedEmailAttachmentCleanupService.DeleteLocalCopies(

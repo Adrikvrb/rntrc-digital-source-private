@@ -412,22 +412,32 @@ public sealed class OutlookEmailService
         {
             return heading + coverageWarning +
                    $"<div style=\"margin:0 0 16px 0;color:#4F5358;\">{count} veículos foram conferidos. " +
-                   "Esta é a primeira fotografia da frota; as próximas emissões apontarão placas que deixarem de constar no RNTRC.</div>";
+                   "Esta é a primeira fotografia da frota; as próximas emissões apontarão todas as entradas e saídas do RNTRC.</div>";
         }
 
+        var additions = audit.DetectedAdditions ?? [];
+        var totalRemovals = audit.DetectedRemovalCount ?? (audit.ExpectedRemovals.Count + audit.UnexpectedRemovals.Count);
         var previousCount = audit.PreviousVehicleCount.ToString("N0", culture);
         var details =
-            $"<div style=\"margin:0;line-height:1.45;color:#4F5358;\">Veículos conferidos: {count} (extrato anterior: {previousCount}).</div>";
+            $"<div style=\"margin:0;line-height:1.45;color:#4F5358;\">Veículos conferidos: {count} (extrato anterior: {previousCount}).</div>" +
+            $"<div style=\"margin:0 0 6px 0;line-height:1.45;color:#4F5358;font-weight:700;\">" +
+            $"Conciliação: {previousCount} + {additions.Count} entrada(s) - {totalRemovals} saída(s) = {count}.</div>";
         if (audit.ExpectedRemovals.Count > 0)
         {
             details +=
                 $"<div style=\"margin:0;line-height:1.45;color:#4F5358;\">{audit.ExpectedRemovals.Count} retirada(s) correspondem a exclusões concluídas neste pedido.</div>";
         }
-
+        if (additions.Count > 0)
+        {
+            details +=
+                "<div style=\"margin:6px 0 2px 0;line-height:1.45;color:#4F5358;\">" +
+                "As entradas aparecem apenas na conciliação numérica. As placas incluídas por este pedido " +
+                "já estão identificadas no resumo acima, sem repetir alterações feitas por outro usuário.</div>";
+        }
         if (audit.UnexpectedRemovals.Count == 0)
         {
             details +=
-                "<div style=\"margin:0 0 16px 0;line-height:1.45;color:#18794E;font-weight:700;\">Nenhuma retirada externa foi identificada desde o extrato anterior.</div>";
+                "<div style=\"margin:6px 0 16px 0;line-height:1.45;color:#18794E;font-weight:700;\">Nenhuma retirada externa foi identificada desde o extrato anterior.</div>";
             return heading + coverageWarning + details;
         }
 
@@ -440,7 +450,6 @@ public sealed class OutlookEmailService
                "<div style=\"margin:6px 0 2px 0;color:#C62828;font-weight:700;\">ATENÇÃO: PLACAS QUE NÃO CONSTAM MAIS NA FROTA</div>" +
                $"<div style=\"margin:0 0 16px 0;\">{removals}</div>";
     }
-
     private static string BuildFleetAuditPlainText(RntrcFleetAuditResult? audit)
     {
         if (audit is null)
@@ -464,18 +473,29 @@ public sealed class OutlookEmailService
         else if (audit.BaselineCreated)
         {
             lines.Add($"{audit.CurrentVehicleCount.ToString("N0", culture)} veículos foram conferidos.");
-            lines.Add("Esta é a primeira fotografia da frota; as próximas emissões apontarão placas que deixarem de constar no RNTRC.");
+            lines.Add("Esta é a primeira fotografia da frota; as próximas emissões apontarão todas as entradas e saídas do RNTRC.");
         }
         else
         {
+            var additions = audit.DetectedAdditions ?? [];
+            var totalRemovals = audit.DetectedRemovalCount ?? (audit.ExpectedRemovals.Count + audit.UnexpectedRemovals.Count);
             lines.Add(
                 $"Veículos conferidos: {audit.CurrentVehicleCount.ToString("N0", culture)} " +
                 $"(extrato anterior: {audit.PreviousVehicleCount.ToString("N0", culture)}).");
+            lines.Add(
+                $"Conciliação: {audit.PreviousVehicleCount.ToString("N0", culture)} + " +
+                $"{additions.Count} entrada(s) - {totalRemovals} saída(s) = " +
+                $"{audit.CurrentVehicleCount.ToString("N0", culture)}.");
             if (audit.ExpectedRemovals.Count > 0)
             {
                 lines.Add($"{audit.ExpectedRemovals.Count} retirada(s) correspondem a exclusões concluídas neste pedido.");
             }
-
+            if (additions.Count > 0)
+            {
+                lines.Add(
+                    "As entradas aparecem apenas na conciliação numérica. As placas incluídas por este pedido " +
+                    "já estão identificadas no resumo acima, sem repetir alterações feitas por outro usuário.");
+            }
             if (audit.UnexpectedRemovals.Count == 0)
             {
                 lines.Add("Nenhuma retirada externa foi identificada desde o extrato anterior.");
@@ -491,7 +511,6 @@ public sealed class OutlookEmailService
         return string.Join(Environment.NewLine, lines) +
                Environment.NewLine + Environment.NewLine;
     }
-
     private static void ReleaseComObject(object? instance)
     {
         try

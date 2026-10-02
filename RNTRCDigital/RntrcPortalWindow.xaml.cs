@@ -26,8 +26,8 @@ public partial class RntrcPortalWindow : Window
     private const int VehicleCommitPollAttempts = 240;
     private const int VehicleCommitStablePolls = 4;
     private const string MissingFleetExtractEmailWarning =
-        "A ANTT não disponibilizou um extrato válido para este envio. Este e-mail contém o resumo textual das alterações realizadas. " +
-        "Quando um novo extrato ficar disponível, o sistema fará o comparativo com o último extrato existente e destacará que as diferenças podem abranger todo o período sem emissão.";
+        "O aplicativo não conseguiu obter um extrato válido da ANTT nesta tentativa. Este e-mail contém o resumo textual das alterações realizadas. " +
+        "Quando um novo extrato válido for obtido, o sistema fará o comparativo com o último extrato confirmado e indicará que as diferenças podem abranger as alterações ocorridas desde essa base.";
     private static readonly TimeSpan StandardActionRetryInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan EmptyOrderCancellationDelay = TimeSpan.FromSeconds(15);
     private readonly IReadOnlyList<RntrcVehicleOperation> _vehicles;
@@ -141,6 +141,8 @@ public partial class RntrcPortalWindow : Window
     public string? OpenOrderCancellationFailureMessage { get; private set; }
     public bool ExistingAlterationOrderDetected { get; private set; }
     public string? ExistingAlterationOrderMessage { get; private set; }
+    public bool ExistingFleetOrderDetected { get; private set; }
+    public string? ExistingFleetOrderMessage { get; private set; }
     public CooperadoWorkflowResult? CooperadoResult { get; private set; }
     public CooperadoCatalogSaveResult? CooperadoCatalogSaveResult { get; private set; }
     public IReadOnlyList<RntrcVehicleEmailResult> FinalVehicleResults => BuildFinalVehicleResults();
@@ -624,22 +626,7 @@ public partial class RntrcPortalWindow : Window
         CoopertralPermissionCheck permission;
         try
         {
-            var certificateSession = await IsCurrentCoopertralRegistrationPageAsync();
-            IsCertificateSession = certificateSession;
-            if (certificateSession)
-            {
-                AuthenticatedGovUserName = "CERTIFICADO";
-                IsAdministratorSession = false;
-                permission = CoopertralPermissionCheck.Authorized;
-            }
-            else
-            {
-                AuthenticatedGovUserName = await DetectAuthenticatedGovUserNameAsync();
-                IsAdministratorSession =
-                    IsAdministratorGovUserName(AuthenticatedGovUserName) ||
-                    await DetectAdministratorSessionAsync();
-                permission = await ValidateCoopertralPermissionAsync();
-            }
+            permission = await ValidateAuthenticatedAccountWithRetryAsync();
         }
         finally
         {
@@ -675,7 +662,7 @@ public partial class RntrcPortalWindow : Window
             MessageBox.Show(
                 unauthorized
                     ? "Esta conta GOV.BR não possui permissão para utilizar o aplicativo da Coopertral.\n\n" +
-                      "O CNPJ 86.442.720/0001-22 não está disponível para esta conta. A tentativa foi registrada no histórico."
+                      "O CNPJ 86.442.720/0001-22 não está disponível para esta conta. A tentativa foi registrada no relatório administrativo de validações."
                     : "Não foi possível confirmar a autorização desta conta no RNTRC Digital.\n\n" +
                       "O aplicativo permanecerá bloqueado. Verifique a internet e tente novamente.",
                 unauthorized ? "Conta sem permissão" : "Não foi possível validar o acesso",
@@ -693,6 +680,230 @@ public partial class RntrcPortalWindow : Window
 
         ReportStatus("Login confirmado. A sessão gov.br permanecerá ativa enquanto o aplicativo estiver aberto.");
         AuthenticationCompleted?.Invoke(this, EventArgs.Empty);
+    }
+
+    private async Task<CoopertralPermissionCheck> ValidateAuthenticatedAccountWithRetryAsync()
+    {
+        var strongestPermission = CoopertralPermissionCheck.Unavailable;
+        const int maximumValidationAttempts = 2;
+
+        for (var validationAttempt = 1;
+             validationAttempt <= maximumValidationAttempts && IsLoaded;
+             validationAttempt++)
+        {
+            if (await DetectCertificateSessionAsync())
+            {
+                MarkCertificateSession();
+                return CoopertralPermissionCheck.Authorized;
+            }
+
+            // O certificado costuma abrir diretamente o cadastro da Coopertral. Este
+            // sinal só vale antes de qualquer navegação feita pela nossa validação,
+            // evitando confundir uma conta pessoal que chegou à mesma página depois.
+            if (validationAttempt == 1 &&
+                await ConfirmCertificateRegistrationContextAsync())
+            {
+                MarkCertificateSession();
+                return CoopertralPermissionCheck.Authorized;
+            }
+
+            var detectedName = await DetectAuthenticatedGovUserNameAsync();
+            if (!string.IsNullOrWhiteSpace(detectedName))
+            {
+                AuthenticatedGovUserName = detectedName.Trim();
+            }
+
+            IsAdministratorSession =
+                IsAdministratorSession ||
+                IsAdministratorGovUserName(AuthenticatedGovUserName) ||
+                await DetectAdministratorSessionAsync();
+
+            var permission = await ValidateCoopertralPermissionAsync();
+            if (permission == CoopertralPermissionCheck.Unauthorized)
+            {
+                return permission;
+            }
+
+            if (permission == CoopertralPermissionCheck.Authorized)
+            {
+                strongestPermission = permission;
+            }
+
+            // A validacao do CNPJ pode navegar ate o seletor da transportadora.
+            // No login com certificado e nessa tela que o campo fixo fica disponivel.
+            if (await DetectCertificateSessionAsync(maximumAttempts: 10, delayMilliseconds: 150))
+            {
+                MarkCertificateSession();
+                return CoopertralPermissionCheck.Authorized;
+            }
+
+            var nameWasDetected = !string.IsNullOrWhiteSpace(AuthenticatedGovUserName);
+            if (permission == CoopertralPermissionCheck.Authorized &&
+                !nameWasDetected &&
+                await ConfirmCertificateRegistrationContextAsync())
+            {
+                MarkCertificateSession();
+                return CoopertralPermissionCheck.Authorized;
+            }
+
+            if (permission == CoopertralPermissionCheck.Authorized && nameWasDetected)
+            {
+                return permission;
+            }
+
+            if (validationAttempt < maximumValidationAttempts)
+            {
+                ReportStatus(
+                    "O portal ainda está concluindo o carregamento da conta. " +
+                    "Aguarde: a página será atualizada para uma segunda verificação.");
+                await ReloadPortalForAuthorizationRetryAsync();
+            }
+        }
+
+        return strongestPermission;
+    }
+
+    private async Task<bool> DetectCertificateSessionAsync(
+        int maximumAttempts = 12,
+        int delayMilliseconds = 150)
+    {
+        var expectedCnpj = JsonSerializer.Serialize(CoopertralCnpjDigits);
+        for (var attempt = 0; attempt < maximumAttempts && IsLoaded; attempt++)
+        {
+            string? result;
+            try
+            {
+                result = await ExecuteStringScriptAsync($$"""
+                    (() => {
+                      const digits = value => String(value || '').replace(/\D/g, '');
+                      if (location.hostname.toLowerCase() !== 'rntrcdigital.antt.gov.br') {
+                        return 'different_host';
+                      }
+
+                      const carrierControl = document.querySelector('#CpfCnpjTransportadorCertificado');
+                      if (!carrierControl) return 'waiting';
+
+                      const fixedControl = carrierControl.disabled || carrierControl.readOnly ||
+                        carrierControl.getAttribute('aria-disabled') === 'true';
+                      const selectedValues = [
+                        carrierControl.value,
+                        carrierControl.getAttribute('value'),
+                        carrierControl.textContent,
+                        ...[...(carrierControl.selectedOptions || [])]
+                          .flatMap(option => [option.value, option.textContent])
+                      ];
+                      return fixedControl &&
+                        selectedValues.some(value => digits(value).includes({{expectedCnpj}}))
+                          ? 'certificate'
+                          : 'not_certificate';
+                    })()
+                    """);
+            }
+            catch
+            {
+                result = null;
+            }
+
+            if (result == "certificate")
+            {
+                return true;
+            }
+
+            if (result == "not_certificate" || result == "different_host")
+            {
+                return false;
+            }
+
+            await Task.Delay(delayMilliseconds);
+        }
+
+        return false;
+    }
+
+    private async Task<bool> ConfirmCertificateRegistrationContextAsync()
+    {
+        // O acesso por certificado pode abrir diretamente o cadastro da Coopertral sem
+        // renderizar o seletor #CpfCnpjTransportadorCertificado. Exigimos duas leituras
+        // consecutivas do CNPJ e do RNTRC e só usamos este sinal quando nenhum nome de
+        // conta pessoal foi encontrado.
+        const int requiredConfirmations = 2;
+        var confirmations = 0;
+        for (var attempt = 0; attempt < 6 && IsLoaded; attempt++)
+        {
+            if (await IsCurrentCoopertralRegistrationPageAsync())
+            {
+                confirmations++;
+                if (confirmations >= requiredConfirmations)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                confirmations = 0;
+            }
+
+            await Task.Delay(250);
+        }
+
+        return false;
+    }
+
+    private void MarkCertificateSession()
+    {
+        IsCertificateSession = true;
+        AuthenticatedGovUserName = "CERTIFICADO";
+        IsAdministratorSession = false;
+    }
+
+    private async Task ReloadPortalForAuthorizationRetryAsync()
+    {
+        if (PortalWebView.CoreWebView2 is null || !IsLoaded)
+        {
+            return;
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(2));
+        if (!IsLoaded)
+        {
+            return;
+        }
+
+        try
+        {
+            PortalWebView.CoreWebView2.Reload();
+        }
+        catch
+        {
+            return;
+        }
+
+        for (var attempt = 0; attempt < 40 && IsLoaded; attempt++)
+        {
+            await Task.Delay(250);
+            try
+            {
+                var state = await ExecuteStringScriptAsync("""
+                    (() => {
+                      const host = location.hostname.toLowerCase();
+                      const portal = host === 'rntrcdigital.antt.gov.br';
+                      return portal && document.readyState === 'complete'
+                        ? 'ready'
+                        : 'waiting';
+                    })()
+                    """);
+                if (state == "ready")
+                {
+                    // A página pode estar completa enquanto os controles ainda são montados.
+                    await Task.Delay(750);
+                    return;
+                }
+            }
+            catch
+            {
+                // A navegação ainda está trocando o documento; a próxima leitura repetirá.
+            }
+        }
     }
 
     private async Task<string> DetectAuthenticatedGovUserNameAsync()
@@ -843,8 +1054,24 @@ public partial class RntrcPortalWindow : Window
                       if (location.pathname.toUpperCase() !== '/TRANSPORTADOR/GERENCIARFROTA') return 'navigating';
 
                       const carrierSelect = document.querySelector('#CpfCnpjTransportadorCertificado');
-                      if (!carrierSelect || carrierSelect.disabled) return 'waiting_control';
-                      const authorized = [...carrierSelect.options].some(option =>
+                      if (!carrierSelect) return 'waiting_control';
+
+                      const fixedControl = carrierSelect.disabled || carrierSelect.readOnly ||
+                        carrierSelect.getAttribute('aria-disabled') === 'true';
+                      if (fixedControl) {
+                        const fixedValues = [
+                          carrierSelect.value,
+                          carrierSelect.getAttribute('value'),
+                          carrierSelect.textContent,
+                          ...[...(carrierSelect.selectedOptions || [])]
+                            .flatMap(option => [option.value, option.textContent])
+                        ];
+                        return fixedValues.some(value => digits(value).includes(expectedCnpj))
+                          ? 'authorized'
+                          : 'cnpj_missing';
+                      }
+
+                      const authorized = [...(carrierSelect.options || [])].some(option =>
                         digits(option.value || option.textContent).includes(expectedCnpj));
                       return authorized ? 'authorized' : 'cnpj_missing';
                     })()
@@ -5177,6 +5404,8 @@ public partial class RntrcPortalWindow : Window
                 preparation = await _fleetExtractAuditService.PrepareAsync(downloadPath!, results);
                 PendingEmail.FleetAudit = preparation.Result;
                 PendingEmail.FleetSnapshot = preparation.Snapshot;
+                PendingEmail.FleetSnapshotCommitted = preparation.SnapshotCommitted;
+                new EmailDeliveryStore().Save(PendingEmail);
             }
 
             var deliveryService = new EmailDeliveryService();
@@ -5201,6 +5430,8 @@ public partial class RntrcPortalWindow : Window
             EmailSent = result.Sent;
             ExtractAttachedToEmail = result.AttachmentIncluded;
             var message = result.Message;
+            if (!string.IsNullOrWhiteSpace(preparation?.SnapshotCommitMessage))
+                message += " " + preparation.SnapshotCommitMessage;
             // Nunca recorrer a outro provedor quando o Outlook pode ter aceitado o envio.
             if (!EmailSent && !result.AcceptanceUncertain && _allowGmailBrowserFallback &&
                 result.FailureKind is OutlookFailureKind.NotInstalled or OutlookFailureKind.NoProfile or OutlookFailureKind.Temporary)
@@ -5243,10 +5474,11 @@ public partial class RntrcPortalWindow : Window
                 if (preparation is not null && ExtractAttachedToEmail)
                 {
                     message += " " + await SaveUnexpectedFleetRemovalHistoryAsync(preparation.Result);
-                    if (preparation.Snapshot is not null)
+                    if (preparation.Snapshot is not null && !PendingEmail.FleetSnapshotCommitted)
                     {
-                        message += " " + await _fleetExtractAuditService.CommitAsync(preparation.Snapshot);
-                        PendingEmail.FleetSnapshotCommitted = true;
+                        var commit = await _fleetExtractAuditService.CommitDetailedAsync(preparation.Snapshot);
+                        message += " " + commit.Message;
+                        PendingEmail.FleetSnapshotCommitted = commit.SharedSynchronized;
                         new EmailDeliveryStore().Save(PendingEmail);
                     }
                 }
@@ -5361,7 +5593,11 @@ public partial class RntrcPortalWindow : Window
             return $"Conferência geral: {audit.CurrentVehicleCount} veículos; primeira fotografia da frota registrada.";
         }
 
-        return $"Conferência geral: {audit.CurrentVehicleCount} veículos; " +
+        var additions = audit.DetectedAdditions?.Count ?? 0;
+        var removals = audit.DetectedRemovalCount ??
+            (audit.ExpectedRemovals.Count + audit.UnexpectedRemovals.Count);
+        return $"Conferência geral: {audit.PreviousVehicleCount} + {additions} entrada(s) - " +
+               $"{removals} saída(s) = {audit.CurrentVehicleCount} veículos; " +
                $"{audit.UnexpectedRemovals.Count} retirada(s) externa(s) detectada(s).";
     }
 
@@ -6079,6 +6315,8 @@ public partial class RntrcPortalWindow : Window
             ownershipMessage + " " +
             "Entre em contato com o responsável, pois somente a conta que abriu o pedido consegue finalizá-lo ou cancelá-lo. " +
             "Esta tentativa foi encerrada sem alterar o pedido existente.\n\nANTT: " + portalMessage;
+        ExistingFleetOrderDetected = true;
+        ExistingFleetOrderMessage = message;
         _batchFailureMessage = message;
         _automationPaused = true;
 
@@ -6087,27 +6325,7 @@ public partial class RntrcPortalWindow : Window
             OperationStatus.Error,
             addToHistory: ShouldAddPortalMessage(null, portalMessage));
 
-        _ = Dispatcher.BeginInvoke(() =>
-        {
-            var owner = Owner;
-            Close();
-            if (owner is not null)
-            {
-                MessageBox.Show(
-                    owner,
-                    message,
-                    "Outra pessoa possui um pedido em andamento",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-                return;
-            }
-
-            MessageBox.Show(
-                message,
-                "Outra pessoa possui um pedido em andamento",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
-        });
+        _ = Dispatcher.BeginInvoke(Close);
     }
 
     private static string BuildActiveOrderOwnershipMessage(ActiveOrderOwnershipMarker? ownership)

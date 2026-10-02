@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
 using System.IO;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
@@ -27,6 +28,7 @@ public partial class MainWindow : Window
     private readonly ICollectionView _historyView;
     private readonly EmailDestinationService _emailDestinationService = new();
     private readonly HistoryStorageService _historyStorageService = new();
+    private readonly AccessValidationReportService _accessValidationReportService;
     private readonly GmailSettingsService _gmailSettingsService = new();
     private readonly OutlookEmailService _outlookEmailService = new();
     private readonly AppUpdateService _appUpdateService = new();
@@ -41,7 +43,11 @@ public partial class MainWindow : Window
     private readonly SemaphoreSlim _scheduledExtractGate = new(1, 1);
     private readonly SemaphoreSlim _connectedUsersRefreshGate = new(1, 1);
     private readonly SemaphoreSlim _databaseInfoRefreshGate = new(1, 1);
+    private readonly SemaphoreSlim _accessValidationRefreshGate = new(1, 1);
     private readonly SemaphoreSlim _updateCheckGate = new(1, 1);
+    private readonly HashSet<string> _notifiedStorageIncidentIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _notifiedAccessValidationIds = new(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlyList<StorageRecoveryIncident> _storageRecoveryIncidents = [];
     private DateTime _selectedHistoryMonth = new(DateTime.Now.Year, DateTime.Now.Month, 1);
     private System.Windows.Forms.NotifyIcon? _trayIcon;
     private System.Windows.Forms.ContextMenuStrip? _trayMenu;
@@ -66,6 +72,8 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        _accessValidationReportService = new AccessValidationReportService(_historyStorageService);
+        _historyStorageService.StorageRecoveryIncidentReported += HistoryStorageService_StorageRecoveryIncidentReported;
         CooperadoPanel.Configure(_historyStorageService, CooperadoCatalogStorageService, () => CanManageCooperados,
             CooperadoViewMode.Operations);
         CooperadoHistoryPanel.Configure(_historyStorageService, CooperadoCatalogStorageService, () => CanManageCooperados,
@@ -575,6 +583,20 @@ public partial class MainWindow : Window
                 WorkflowStatusText.Text = "A sessão gov.br expirou. Entre novamente pelo botão superior.";
                 WorkflowStatusText.Foreground = (Brush)FindResource("DangerBrush");
             }
+            else if (portalWindow.ExistingFleetOrderDetected)
+            {
+                var existingOrderMessage = portalWindow.ExistingFleetOrderMessage ??
+                    "A ANTT informou que já existe um pedido de Gerenciamento de Frota em andamento.";
+                WorkflowStatusText.Text =
+                    "Já existe um pedido de Gerenciamento de Frota em andamento. O lote não foi iniciado.";
+                WorkflowStatusText.Foreground = (Brush)FindResource("DangerBrush");
+                MessageBox.Show(
+                    this,
+                    existingOrderMessage,
+                    "Pedido de frota já em andamento",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
             else if (portalWindow.EmailSent)
             {
                 SetStepState(3, StepState.Complete);
@@ -627,7 +649,7 @@ public partial class MainWindow : Window
             }
             var rejectedVehicles = portalWindow.FinalVehicleResults
                 .Where(result => !result.Succeeded).ToArray();
-            if (rejectedVehicles.Length > 0)
+            if (rejectedVehicles.Length > 0 && !portalWindow.ExistingFleetOrderDetected)
             {
                 WorkflowStatusText.Text = $"{rejectedVehicles.Length} placa(s) não concluída(s). " +
                     "Confira os motivos no alerta e no histórico.";
@@ -1022,6 +1044,11 @@ public partial class MainWindow : Window
         _scheduledExtractTimer.Start();
         _updateCheckTimer.Start();
         ScheduledExtractTimer_Tick(null, EventArgs.Empty);
+        if (_govSessionAuthenticated && _isAdministrator)
+        {
+            await RefreshStorageRecoveryIncidentsAsync(showAlert: true);
+            await RefreshAccessValidationReportAsync(showAlert: true);
+        }
     }
 
     private async Task<bool> TryDetectSharedHistoryAsync()
@@ -1216,6 +1243,10 @@ public partial class MainWindow : Window
         if (_isAdministrator && ConnectedUsersView.Visibility == Visibility.Visible)
         {
             await RefreshConnectedUsersAsync();
+        }
+        if (_isAdministrator)
+        {
+            await RefreshAccessValidationReportAsync(showAlert: true);
         }
     }
 
@@ -1459,18 +1490,16 @@ public partial class MainWindow : Window
         {
             _allowApplicationExit = false;
             _isApplyingUpdate = false;
-            _updateRestartPending = false;
             _updateRestartRequested = false;
-            _pendingUpdateVersion = null;
-            UpdateNoticeBorder.Visibility = Visibility.Collapsed;
             _historyRefreshTimer.Start();
             _scheduledExtractTimer.Start();
-            _updateCheckTimer.Start();
+            ShowPendingUpdateNotice();
             UpdateFormState();
             MessageBox.Show(
                 this,
                 "A atualização foi baixada, mas não pôde ser instalada agora. " +
-                "O aplicativo continuará funcionando e tentará novamente mais tarde.\n\n" + ex.Message,
+                "O aplicativo continuará funcionando. Quando quiser tentar novamente, " +
+                "clique em ATUALIZAR O PROGRAMA AGORA.\n\n" + ex.Message,
                 "Não foi possível reiniciar para atualizar",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -1640,7 +1669,9 @@ public partial class MainWindow : Window
             var normalizedQuery = NormalizeHistorySearch(query);
             var selectedMonth = _selectedHistoryMonth;
             var wasShared = _historyStorageService.IsShared;
-            var records = await _historyStorageService.LoadAsync(selectedMonth, query);
+            var records = (await _historyStorageService.LoadAsync(selectedMonth, query))
+                .Where(record => !AccessValidationReportService.IsValidationRecord(record))
+                .ToArray();
             if (wasShared != _historyStorageService.IsShared)
             {
                 ConfigureHistoryStorageDisplay();
@@ -1768,12 +1799,14 @@ public partial class MainWindow : Window
         ConnectedUsersView.Visibility = Visibility.Collapsed;
         VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
         DatabaseInfoView.Visibility = Visibility.Collapsed;
+        AccessValidationView.Visibility = Visibility.Collapsed;
         OperationNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
         HistoryNavButton.Style = (Style)FindResource("NavButtonStyle");
         QuickVehicleCatalogNavButton.Style = (Style)FindResource("NavButtonStyle");
         ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
         VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
         VehicleActivityBar.Visibility = _isRunning ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -1802,12 +1835,14 @@ public partial class MainWindow : Window
         ConnectedUsersView.Visibility = Visibility.Collapsed;
         VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
         DatabaseInfoView.Visibility = Visibility.Collapsed;
+        AccessValidationView.Visibility = Visibility.Collapsed;
         OperationNavButton.Style = (Style)FindResource("NavButtonStyle");
         HistoryNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
         QuickVehicleCatalogNavButton.Style = (Style)FindResource("NavButtonStyle");
         ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
         VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
         VehicleHistoryTabs.SelectedItem = VehicleHistoryOperationsTab;
     }
 
@@ -1862,12 +1897,14 @@ public partial class MainWindow : Window
         ConnectedUsersView.Visibility = Visibility.Collapsed;
         VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
         DatabaseInfoView.Visibility = Visibility.Collapsed;
+        AccessValidationView.Visibility = Visibility.Collapsed;
         OperationNavButton.Style = (Style)FindResource("NavButtonStyle");
         HistoryNavButton.Style = (Style)FindResource("NavButtonStyle");
         QuickVehicleCatalogNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
         ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
         VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
         QuickVehicleCatalogPanel.SetCurrentGovUser(_authenticatedGovUserName);
         await QuickVehicleCatalogPanel.RefreshCatalogAsync();
     }
@@ -1975,12 +2012,14 @@ public partial class MainWindow : Window
         ConnectedUsersView.Visibility = Visibility.Visible;
         VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
         DatabaseInfoView.Visibility = Visibility.Collapsed;
+        AccessValidationView.Visibility = Visibility.Collapsed;
         OperationNavButton.Style = (Style)FindResource("NavButtonStyle");
         HistoryNavButton.Style = (Style)FindResource("NavButtonStyle");
         QuickVehicleCatalogNavButton.Style = (Style)FindResource("NavButtonStyle");
         ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
         VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
         await RefreshConnectedUsersAsync();
     }
 
@@ -2003,13 +2042,144 @@ public partial class MainWindow : Window
         ConnectedUsersView.Visibility = Visibility.Collapsed;
         VehicleAnalysisPanel.Visibility = Visibility.Visible;
         DatabaseInfoView.Visibility = Visibility.Collapsed;
+        AccessValidationView.Visibility = Visibility.Collapsed;
         OperationNavButton.Style = (Style)FindResource("NavButtonStyle");
         HistoryNavButton.Style = (Style)FindResource("NavButtonStyle");
         QuickVehicleCatalogNavButton.Style = (Style)FindResource("NavButtonStyle");
         ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
         VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
         await VehicleAnalysisPanel.RefreshAnalysisAsync();
+    }
+
+    private async void AccessValidationNavButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_govSessionAuthenticated || !_isAdministrator)
+        {
+            return;
+        }
+
+        SetMainSectionHeading(
+            "Validações de acesso",
+            "Consulte falhas de autorização do GOV.BR e do CNPJ da Coopertral.");
+
+        HistoryMenuPopup.IsOpen = false;
+        QuickCatalogMenuPopup.IsOpen = false;
+        CooperadoPanel.Visibility = Visibility.Collapsed;
+        CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+        QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
+        OperationView.Visibility = Visibility.Collapsed;
+        HistoryView.Visibility = Visibility.Collapsed;
+        QuickVehicleCatalogPanel.Visibility = Visibility.Collapsed;
+        ConnectedUsersView.Visibility = Visibility.Collapsed;
+        VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
+        DatabaseInfoView.Visibility = Visibility.Collapsed;
+        AccessValidationView.Visibility = Visibility.Visible;
+
+        CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        OperationNavButton.Style = (Style)FindResource("NavButtonStyle");
+        HistoryNavButton.Style = (Style)FindResource("NavButtonStyle");
+        QuickVehicleCatalogNavButton.Style = (Style)FindResource("NavButtonStyle");
+        ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
+        VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
+        DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        AccessValidationNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
+
+        await RefreshAccessValidationReportAsync(showAlert: false, markAsSeen: true);
+    }
+
+    private async void RefreshAccessValidationButton_Click(object sender, RoutedEventArgs e)
+    {
+        await RefreshAccessValidationReportAsync(showAlert: false, markAsSeen: true);
+    }
+
+    private async Task RefreshAccessValidationReportAsync(
+        bool showAlert,
+        bool markAsSeen = false)
+    {
+        if (!_govSessionAuthenticated || !_isAdministrator)
+        {
+            return;
+        }
+
+        await _accessValidationRefreshGate.WaitAsync();
+        RefreshAccessValidationButton.IsEnabled = false;
+        try
+        {
+            var incidents = await _accessValidationReportService.LoadAsync();
+            ApplyAccessValidationIncidents(incidents);
+
+            var newIncidents = incidents
+                .Where(incident => incident.IsNew)
+                .ToArray();
+            if (showAlert)
+            {
+                var notNotified = newIncidents
+                    .Where(incident => _notifiedAccessValidationIds.Add(incident.Identity))
+                    .ToArray();
+                if (notNotified.Length > 0)
+                {
+                    var latest = notNotified[0];
+                    MessageBox.Show(
+                        this,
+                        $"Foram identificadas {notNotified.Length:N0} nova(s) falha(s) de validação de acesso.\n\n" +
+                        $"Mais recente: {latest.Title}\n" +
+                        $"Conta: {latest.UserLabel}\n" +
+                        $"Data: {latest.TimeLabel}\n\n" +
+                        "Abra Validações de acesso para consultar os detalhes.",
+                        "Atenção — nova falha de validação",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+            }
+
+            if (markAsSeen && newIncidents.Length > 0)
+            {
+                await _accessValidationReportService.MarkSeenAsync(incidents);
+                incidents = incidents
+                    .Select(incident => incident with { IsNew = false })
+                    .ToArray();
+                ApplyAccessValidationIncidents(incidents);
+            }
+
+            AccessValidationLastRefreshText.Text = $"Atualizado às {DateTime.Now:HH:mm:ss}";
+            AccessValidationLastRefreshText.Foreground = (Brush)FindResource("MutedText");
+        }
+        catch (Exception ex)
+        {
+            AccessValidationSummaryText.Text =
+                "Não foi possível atualizar as validações agora: " + ex.Message;
+            AccessValidationSummaryText.Foreground = (Brush)FindResource("DangerBrush");
+        }
+        finally
+        {
+            RefreshAccessValidationButton.IsEnabled = true;
+            _accessValidationRefreshGate.Release();
+        }
+    }
+
+    private void ApplyAccessValidationIncidents(
+        IReadOnlyList<AccessValidationIncident> incidents)
+    {
+        AccessValidationList.ItemsSource = incidents.Take(250).ToArray();
+        AccessValidationEmptyText.Visibility = incidents.Count == 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        var newCount = incidents.Count(incident => incident.IsNew);
+        AccessValidationBadge.Visibility = newCount > 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        AccessValidationCountText.Text = newCount > 99 ? "99+" : newCount.ToString("N0");
+        AccessValidationSummaryText.Text = incidents.Count == 0
+            ? "Nenhuma falha de validação de acesso foi registrada."
+            : newCount == 0
+                ? $"{incidents.Count:N0} ocorrência(s) registrada(s); todas já foram visualizadas neste computador."
+                : $"{newCount:N0} ocorrência(s) nova(s) de {incidents.Count:N0} registro(s). Abra esta área para marcá-las como vistas.";
+        AccessValidationSummaryText.Foreground = newCount > 0
+            ? (Brush)FindResource("DangerBrush")
+            : (Brush)FindResource("MutedText");
     }
 
     private async void DatabaseInfoNavButton_Click(object sender, RoutedEventArgs e)
@@ -2031,12 +2201,14 @@ public partial class MainWindow : Window
         ConnectedUsersView.Visibility = Visibility.Collapsed;
         VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
         DatabaseInfoView.Visibility = Visibility.Visible;
+        AccessValidationView.Visibility = Visibility.Collapsed;
         OperationNavButton.Style = (Style)FindResource("NavButtonStyle");
         HistoryNavButton.Style = (Style)FindResource("NavButtonStyle");
         QuickVehicleCatalogNavButton.Style = (Style)FindResource("NavButtonStyle");
         ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
         VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
+        AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
         await RefreshDatabaseInfoAsync();
     }
 
@@ -2060,9 +2232,11 @@ public partial class MainWindow : Window
         {
             var databaseInfoTask = _historyStorageService.GetSharedDatabaseStorageInfoAsync();
             var installationSizeTask = Task.Run(CalculateInstallationSize);
-            await Task.WhenAll(databaseInfoTask, installationSizeTask);
+            var recoveryIncidentsTask = _historyStorageService.LoadRecoveryIncidentsAsync();
+            await Task.WhenAll(databaseInfoTask, installationSizeTask, recoveryIncidentsTask);
             var info = await databaseInfoTask;
             var installationBytes = await installationSizeTask;
+            ApplyStorageRecoveryIncidents(await recoveryIncidentsTask, showAlert: false);
             DatabaseShareLinkTextBox.Text = info.ShareLink;
             DatabaseInstallationSizeText.Text = FormatStorageSize(installationBytes);
             DatabaseTotalSizeText.Text = FormatStorageSize(info.TotalBytes + installationBytes);
@@ -2076,6 +2250,7 @@ public partial class MainWindow : Window
                 DatabaseLastModifiedText.Text = "—";
                 DatabaseHistorySizeText.Text = "—";
                 DatabaseControlSizeText.Text = "—";
+                DatabaseBackupSizeText.Text = "—";
                 DatabaseOtherSizeText.Text = "—";
                 DatabaseLastRefreshText.Text = info.ErrorMessage ?? _historyStorageService.StorageStatus;
                 DatabaseLastRefreshText.Foreground = (Brush)FindResource("DangerBrush");
@@ -2094,6 +2269,8 @@ public partial class MainWindow : Window
                 $"{FormatStorageSize(info.HistoryBytes)} • {FormatFileCount(info.HistoryFileCount)}";
             DatabaseControlSizeText.Text =
                 $"{FormatStorageSize(info.ControlBytes)} • {FormatFileCount(info.ControlFileCount)}";
+            DatabaseBackupSizeText.Text =
+                $"{FormatStorageSize(info.BackupBytes)} • {FormatFileCount(info.BackupFileCount)}";
             DatabaseOtherSizeText.Text =
                 $"{FormatStorageSize(info.OtherBytes)} • {FormatFileCount(info.OtherFileCount)}";
             DatabaseLastRefreshText.Text = string.IsNullOrWhiteSpace(info.ErrorMessage)
@@ -2112,6 +2289,101 @@ public partial class MainWindow : Window
         {
             RefreshDatabaseInfoButton.IsEnabled = true;
             _databaseInfoRefreshGate.Release();
+        }
+    }
+
+    private async Task RefreshStorageRecoveryIncidentsAsync(bool showAlert)
+    {
+        if (!_govSessionAuthenticated || !_isAdministrator) return;
+        try
+        {
+            var incidents = await _historyStorageService.LoadRecoveryIncidentsAsync();
+            ApplyStorageRecoveryIncidents(incidents, showAlert);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            StorageRecoveryIncidentSummaryText.Text =
+                "Não foi possível consultar os incidentes de armazenamento: " + ex.Message;
+            StorageRecoveryIncidentSummaryText.Foreground = (Brush)FindResource("DangerBrush");
+        }
+    }
+
+    private void HistoryStorageService_StorageRecoveryIncidentReported(StorageRecoveryIncident incident)
+    {
+        _ = Dispatcher.InvokeAsync(async () =>
+        {
+            if (_govSessionAuthenticated && _isAdministrator)
+                await RefreshStorageRecoveryIncidentsAsync(showAlert: true);
+        });
+    }
+
+    private void ApplyStorageRecoveryIncidents(
+        IReadOnlyList<StorageRecoveryIncident> incidents,
+        bool showAlert)
+    {
+        _storageRecoveryIncidents = incidents;
+        StorageRecoveryIncidentList.ItemsSource = incidents.Take(50).ToArray();
+        StorageRecoveryEmptyText.Visibility = incidents.Count == 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        var pending = incidents.Where(item => !item.IsAcknowledged).ToArray();
+        AcknowledgeStorageIncidentsButton.Visibility = pending.Length > 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        DatabaseIncidentBadge.Visibility = pending.Length > 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        DatabaseIncidentCountText.Text = pending.Length > 99 ? "99+" : pending.Length.ToString("N0");
+        StorageRecoveryIncidentSummaryText.Text = incidents.Count == 0
+            ? "Nenhum arquivo precisou ser recuperado por backup."
+            : pending.Length == 0
+                ? $"{incidents.Count:N0} recuperação(ões) registrada(s); todas já foram marcadas como analisadas."
+                : $"{pending.Length:N0} recuperação(ões) ainda requer(em) conferência do administrador.";
+        StorageRecoveryIncidentSummaryText.Foreground = pending.Length > 0
+            ? (Brush)FindResource("DangerBrush")
+            : (Brush)FindResource("MutedText");
+
+        if (!showAlert) return;
+        var newPending = pending
+            .Where(item => _notifiedStorageIncidentIds.Add(item.Id))
+            .ToArray();
+        if (newPending.Length == 0) return;
+        var latest = newPending[0];
+        MessageBox.Show(
+            this,
+            $"O sistema precisou usar uma cópia de segurança para recuperar {newPending.Length:N0} arquivo(s).\n\n" +
+            $"Ocorrência mais recente: {latest.Title}.\n" +
+            $"{latest.ImpactLabel}\n\n" +
+            "Abra Banco de dados para conferir o período afetado, os caminhos dos arquivos e marcar a análise.",
+            "Atenção — arquivo recuperado por backup",
+            MessageBoxButton.OK,
+            MessageBoxImage.Warning);
+    }
+
+    private async void AcknowledgeStorageIncidentsButton_Click(object sender, RoutedEventArgs e)
+    {
+        var pending = _storageRecoveryIncidents.Where(item => !item.IsAcknowledged).ToArray();
+        if (pending.Length == 0) return;
+        var confirmation = MessageBox.Show(
+            this,
+            "Marque como analisado somente depois de conferir o período afetado e comparar os registros necessários.\n\n" +
+            $"Confirmar a análise de {pending.Length:N0} ocorrência(s)?",
+            "Confirmar análise dos arquivos recuperados",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirmation != MessageBoxResult.Yes) return;
+
+        AcknowledgeStorageIncidentsButton.IsEnabled = false;
+        try
+        {
+            await _historyStorageService.AcknowledgeRecoveryIncidentsAsync(
+                pending.Select(item => item.Id),
+                _authenticatedGovUserName);
+            await RefreshStorageRecoveryIncidentsAsync(showAlert: false);
+        }
+        finally
+        {
+            AcknowledgeStorageIncidentsButton.IsEnabled = true;
         }
     }
 
@@ -2383,6 +2655,9 @@ public partial class MainWindow : Window
         ConnectedUsersNavButton.Visibility = Visibility.Collapsed;
         VehicleAnalysisNavButton.Visibility = Visibility.Collapsed;
         DatabaseInfoNavButton.Visibility = Visibility.Collapsed;
+        DatabaseIncidentBadge.Visibility = Visibility.Collapsed;
+        AccessValidationNavButton.Visibility = Visibility.Collapsed;
+        AccessValidationBadge.Visibility = Visibility.Collapsed;
         CooperadoNavButton.Visibility = Visibility.Collapsed;
         HistoryCooperadosMenuButton.Visibility = Visibility.Collapsed;
         QuickCooperadoCatalogMenuButton.Visibility = Visibility.Collapsed;
@@ -2396,11 +2671,13 @@ public partial class MainWindow : Window
         VehicleAnalysisPanel.ClearAnalysis();
         if (ConnectedUsersView.Visibility == Visibility.Visible ||
             VehicleAnalysisPanel.Visibility == Visibility.Visible ||
-            DatabaseInfoView.Visibility == Visibility.Visible)
+            DatabaseInfoView.Visibility == Visibility.Visible ||
+            AccessValidationView.Visibility == Visibility.Visible)
         {
             ConnectedUsersView.Visibility = Visibility.Collapsed;
             VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
             DatabaseInfoView.Visibility = Visibility.Collapsed;
+            AccessValidationView.Visibility = Visibility.Collapsed;
             CooperadoPanel.Visibility = Visibility.Collapsed;
             CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
             QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
@@ -2411,6 +2688,7 @@ public partial class MainWindow : Window
             ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
             VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
             DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+            AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
         }
         GovSessionTitleText.Text = "ENTRAR NO GOV.BR";
         GovSessionDetailText.Text = detail;
@@ -2428,6 +2706,7 @@ public partial class MainWindow : Window
         ConnectedUsersNavButton.Visibility = mappingVisibility;
         VehicleAnalysisNavButton.Visibility = mappingVisibility;
         DatabaseInfoNavButton.Visibility = mappingVisibility;
+        AccessValidationNavButton.Visibility = mappingVisibility;
         var cooperadoVisibility = CanManageCooperados ? Visibility.Visible : Visibility.Collapsed;
         CooperadoNavButton.Visibility = cooperadoVisibility;
         HistoryCooperadosMenuButton.Visibility = cooperadoVisibility;
@@ -2445,6 +2724,11 @@ public partial class MainWindow : Window
             : "Operação automática protegida";
         GovLoginButton.Background = new SolidColorBrush(Color.FromRgb(232, 244, 237));
         GovLoginButton.BorderBrush = new SolidColorBrush(Color.FromRgb(168, 213, 188));
+        if (_isAdministrator && IsLoaded)
+        {
+            _ = RefreshStorageRecoveryIncidentsAsync(showAlert: true);
+            _ = RefreshAccessValidationReportAsync(showAlert: true);
+        }
     }
 
     private void GmailSettingsButton_Click(object sender, RoutedEventArgs e)
@@ -2614,6 +2898,11 @@ public partial class MainWindow : Window
     private bool FilterHistoryRecord(object item)
     {
         if (item is not OperationRecord record)
+        {
+            return false;
+        }
+
+        if (AccessValidationReportService.IsValidationRecord(record))
         {
             return false;
         }
