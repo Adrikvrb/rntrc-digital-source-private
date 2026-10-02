@@ -70,6 +70,7 @@ public partial class RntrcPortalWindow : Window
     private int _currentIndex;
     private bool _browserReady;
     private bool _browserEventsAttached;
+    private bool _clearingPortalCookies;
     private bool _automaticBatchStarted;
     private bool _automationPausedState;
     private bool _automationPaused
@@ -285,7 +286,11 @@ public partial class RntrcPortalWindow : Window
             PrepareButton.Visibility = Visibility.Collapsed;
             NextButton.Visibility = Visibility.Collapsed;
             FinalizeButton.Visibility = Visibility.Collapsed;
-            PrivacyText.Text = "Entre somente pela página oficial do gov.br exibida nesta janela. A tela principal será liberada após a autenticação; usuário, senha e códigos não são recebidos pelo aplicativo.";
+            ClearPortalCookiesButton.Visibility = Visibility.Visible;
+            PrivacyText.Text =
+                "Entre somente pela página oficial do gov.br exibida nesta janela. Se o portal não abrir corretamente, " +
+                "o botão abaixo remove somente os cookies da sessão e reinicia o aplicativo. As permissões da conta, " +
+                "o certificado digital e os arquivos do sistema são preservados.";
         }
         else if (_vehicles.Count > 0)
         {
@@ -6475,6 +6480,42 @@ public partial class RntrcPortalWindow : Window
         }
     }
 
+    private async void ClearPortalCookiesButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_keepAliveAfterLogin || _clearingPortalCookies)
+        {
+            return;
+        }
+
+        _clearingPortalCookies = true;
+        ClearPortalCookiesButton.IsEnabled = false;
+        try
+        {
+            ReportStatus("Limpando somente os cookies da sessão do portal...");
+            await EnsureBrowserInitializedAsync();
+            await PortalWebView.CoreWebView2!.Profile.ClearBrowsingDataAsync(
+                CoreWebView2BrowsingDataKinds.Cookies);
+
+            ReportStatus("Cookies removidos. Reiniciando o aplicativo para abrir uma sessão limpa...");
+            await Task.Delay(300);
+            if (Application.Current is not App app)
+            {
+                throw new InvalidOperationException(
+                    "O aplicativo não encontrou o processo principal para realizar o reinício.");
+            }
+
+            app.RestartApplication();
+        }
+        catch (Exception ex)
+        {
+            _clearingPortalCookies = false;
+            ClearPortalCookiesButton.IsEnabled = true;
+            ReportStatus(
+                "Os cookies não puderam ser limpos com segurança: " + ex.Message,
+                OperationStatus.Error,
+                addToHistory: true);
+        }
+    }
     private async void ReloadButton_Click(object sender, RoutedEventArgs e)
     {
         try

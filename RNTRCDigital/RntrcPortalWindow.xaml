@@ -141,6 +141,11 @@
 
                         <TextBlock x:Name="PrivacyText" Margin="2,15,2,0" FontSize="9" Foreground="{StaticResource Muted}" TextWrapping="Wrap"
                                    Text="Faça somente o login na página oficial do gov.br. Depois disso, o aplicativo abre a frota da Coopertral e processa o lote automaticamente. Usuário, senha e códigos não são recebidos pelo aplicativo." />
+                        <Button x:Name="ClearPortalCookiesButton" Margin="0,12,0,0" Height="38"
+                                Style="{StaticResource PortalButton}" Visibility="Collapsed"
+                                Click="ClearPortalCookiesButton_Click"
+                                ToolTip="Remove somente os cookies desta sessão do portal e reinicia o aplicativo"
+                                Content="Limpar cookies e reiniciar" />
                     </StackPanel>
                 </ScrollViewer>
             </Border>

@@ -1,5 +1,6 @@
 ﻿using System.Configuration;
 using System.Data;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Text;
@@ -55,6 +56,32 @@ namespace RNTRCDigital
             startupWindow.Show();
         }
 
+        internal void RestartApplication()
+        {
+            if (IsShuttingDown)
+            {
+                return;
+            }
+
+            var executablePath = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath))
+            {
+                throw new InvalidOperationException(
+                    "O executável do RNTRC Digital não foi localizado para o reinício.");
+            }
+
+            var startInfo = new ProcessStartInfo(executablePath)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = AppContext.BaseDirectory
+            };
+            startInfo.ArgumentList.Add(Program.RestartAfterPidArgument);
+            startInfo.ArgumentList.Add(Environment.ProcessId.ToString());
+
+            _ = Process.Start(startInfo) ?? throw new InvalidOperationException(
+                "O Windows não conseguiu preparar a nova abertura do RNTRC Digital.");
+            ShutdownApplication();
+        }
         internal void ShutdownApplication()
         {
             if (IsShuttingDown)
