@@ -25,6 +25,8 @@ public partial class RntrcPortalWindow : Window
     private const int TransferVerificationPollAttempts = 240;
     private const int VehicleCommitPollAttempts = 240;
     private const int VehicleCommitStablePolls = 4;
+    private const int MaximumPortalAvailabilityRetries = 3;
+    private const int OrphanBackdropPollsBeforeRecovery = 6;
     private const string MissingFleetExtractEmailWarning =
         "O aplicativo não conseguiu obter um extrato válido da ANTT nesta tentativa. Este e-mail contém o resumo textual das alterações realizadas. " +
         "Quando um novo extrato válido for obtido, o sistema fará o comparativo com o último extrato confirmado e indicará que as diferenças podem abranger as alterações ocorridas desde essa base.";
@@ -71,6 +73,8 @@ public partial class RntrcPortalWindow : Window
     private bool _browserReady;
     private bool _browserEventsAttached;
     private bool _clearingPortalCookies;
+    private bool _portalAvailabilityRecoveryRunning;
+    private int _portalAvailabilityRetryCount;
     private bool _automaticBatchStarted;
     private bool _automationPausedState;
     private bool _automationPaused
@@ -422,6 +426,15 @@ public partial class RntrcPortalWindow : Window
             return;
         }
 
+        var http503Detected = e.HttpStatusCode == 503 ||
+            (e.IsSuccess && await IsPortalUnavailablePageAsync());
+        if (_keepAliveAfterLogin && !_authenticationCompletedRaised &&
+            (!e.IsSuccess || http503Detected))
+        {
+            await RecoverInitialPortalAvailabilityAsync(http503Detected);
+            return;
+        }
+
         if (!e.IsSuccess)
         {
             ReportStatus("O portal não respondeu. Verifique a internet e use o botão Atualizar.", OperationStatus.Error, addToHistory: true);
@@ -431,6 +444,8 @@ public partial class RntrcPortalWindow : Window
             }
             return;
         }
+
+        _portalAvailabilityRetryCount = 0;
 
         var host = PortalWebView.Source?.Host ?? string.Empty;
         var isRntrcPortal = host.Contains("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase);
@@ -528,6 +543,81 @@ public partial class RntrcPortalWindow : Window
         else if (!_mappingMode && isRntrcPortal && _vehicles.Count > 0)
         {
             await TryRunAutomaticFlowAsync();
+        }
+    }
+
+    private async Task<bool> IsPortalUnavailablePageAsync()
+    {
+        try
+        {
+            var result = await ExecuteStringScriptAsync("""
+                (() => {
+                  const text = `${document.title || ''} ${document.body?.innerText || ''}`
+                    .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase()
+                    .replace(/\s+/g, ' ');
+                  return text.includes('HTTP ERROR 503') ||
+                    text.includes('SERVICE UNAVAILABLE') ||
+                    text.includes('THE SERVICE IS UNAVAILABLE')
+                    ? 'unavailable'
+                    : 'available';
+                })()
+                """);
+            return result == "unavailable";
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task RecoverInitialPortalAvailabilityAsync(bool http503Detected)
+    {
+        if (_portalAvailabilityRecoveryRunning)
+        {
+            return;
+        }
+
+        if (_portalAvailabilityRetryCount >= MaximumPortalAvailabilityRetries)
+        {
+            ReportStatus(
+                http503Detected
+                    ? "O RNTRC permaneceu indisponível após 3 tentativas. O erro HTTP 503 vem do serviço ou da rota desta rede até ele; limpar cookies não corrige esse erro. Use Atualizar mais tarde ou tente outra conexão."
+                    : "O portal permaneceu sem responder após 3 tentativas. Verifique a conexão deste computador e use Atualizar para iniciar uma nova tentativa.",
+                OperationStatus.Error,
+                addToHistory: true);
+            return;
+        }
+
+        _portalAvailabilityRecoveryRunning = true;
+        try
+        {
+            var attempt = ++_portalAvailabilityRetryCount;
+            var delaySeconds = attempt * 3;
+            ReportStatus(
+                http503Detected
+                    ? $"O RNTRC respondeu com indisponibilidade temporária (HTTP 503). Nova tentativa {attempt}/{MaximumPortalAvailabilityRetries} em {delaySeconds} segundos."
+                    : $"O portal não respondeu. Nova tentativa {attempt}/{MaximumPortalAvailabilityRetries} em {delaySeconds} segundos.",
+                OperationStatus.Information);
+
+            await Task.Delay(TimeSpan.FromSeconds(delaySeconds));
+            if (!IsLoaded || _authenticationCompletedRaised || PortalWebView.CoreWebView2 is null)
+            {
+                return;
+            }
+
+            PortalWebView.CoreWebView2.Stop();
+            PortalWebView.CoreWebView2.Navigate(PortalUrl);
+        }
+        catch (Exception ex)
+        {
+            ReportStatus(
+                "A tentativa automática de reabrir o RNTRC falhou: " + ex.Message,
+                OperationStatus.Error,
+                addToHistory: true);
+        }
+        finally
+        {
+            _portalAvailabilityRecoveryRunning = false;
         }
     }
 
@@ -3649,6 +3739,8 @@ public partial class RntrcPortalWindow : Window
                       const blockingDialog = [...document.querySelectorAll(
                         '#manterVeiculoModal, .modal, [role="dialog"], .swal2-container, .bootbox, .jconfirm')]
                         .some(visible);
+                      const backdropVisible = [...document.querySelectorAll('.modal-backdrop')].some(visible);
+                      if (backdropVisible && !blockingDialog) return 'orphan_backdrop';
                       return blockingDialog ? 'dialog_open' : 'ready';
                     })()
                     """);
@@ -3707,7 +3799,7 @@ public partial class RntrcPortalWindow : Window
                   const busySelectors = [
                     '#loading', '#loader', '#divLoading', '.loading-overlay', '.loading-container',
                     '.blockUI.blockOverlay', '.blockOverlay', '.k-loading-mask', '.preloader',
-                    '.spinner-border', '.spinner-grow', '[aria-busy="true"]', '.modal-backdrop'
+                    '.spinner-border', '.spinner-grow', '[aria-busy="true"]'
                   ];
                   const pageBusy = document.readyState !== 'complete' ||
                     (window.jQuery && window.jQuery.active > 0) ||
@@ -3716,8 +3808,12 @@ public partial class RntrcPortalWindow : Window
                   const blockingDialog = [...document.querySelectorAll(
                     '#manterVeiculoModal, .modal, [role="dialog"], .swal2-container, .bootbox, .jconfirm')]
                     .some(visible);
+                  const backdropVisible = [...document.querySelectorAll('.modal-backdrop')].some(visible);
 
-                  if (!recorded) return pageBusy ? 'loading' : 'not_recorded';
+                  if (backdropVisible && !blockingDialog) {
+                    return recorded ? 'recorded_orphan_backdrop' : 'orphan_backdrop';
+                  }
+                  if (!recorded) return pageBusy || blockingDialog ? 'loading' : 'not_recorded';
                   if (pageBusy) return 'recorded_loading';
                   if (blockingDialog) return 'recorded_dialog';
                   return 'recorded_ready';
@@ -3739,7 +3835,9 @@ public partial class RntrcPortalWindow : Window
     private async Task<bool> WaitForVehicleCommitBarrierAsync(RntrcVehicleOperation vehicle)
     {
         var stablePolls = 0;
+        var orphanBackdropPolls = 0;
         var recordedAtLeastOnce = false;
+        var orphanBackdropDetected = false;
         for (var attempt = 0; attempt < VehicleCommitPollAttempts && IsLoaded; attempt++)
         {
             var state = await GetVehicleCommitStateAsync(vehicle);
@@ -3756,6 +3854,24 @@ public partial class RntrcPortalWindow : Window
             {
                 stablePolls = 0;
                 recordedAtLeastOnce |= state?.StartsWith("recorded", StringComparison.Ordinal) == true;
+            }
+
+            if (state is "recorded_orphan_backdrop" or "orphan_backdrop")
+            {
+                orphanBackdropPolls++;
+                if (orphanBackdropPolls >= OrphanBackdropPollsBeforeRecovery)
+                {
+                    orphanBackdropDetected = true;
+                    ReportStatus(
+                        "A ANTT deixou a tela de confirmação escurecida e sem diálogo. Recarregando o pedido para conferir a alteração antes de continuar.",
+                        OperationStatus.Information,
+                        vehicle);
+                    break;
+                }
+            }
+            else
+            {
+                orphanBackdropPolls = 0;
             }
 
             if (attempt is 19 or 59 or 119 or 179)
@@ -3775,7 +3891,9 @@ public partial class RntrcPortalWindow : Window
         if (!string.IsNullOrWhiteSpace(orderUrl) && PortalWebView.CoreWebView2 is not null)
         {
             ReportStatus(
-                "A atualização da ANTT ultrapassou o tempo normal. Recarregando o pedido para confirmar a alteração antes de continuar.",
+                orphanBackdropDetected
+                    ? "Recuperando a tela escurecida do pedido e confirmando se a placa já foi registrada."
+                    : "A atualização da ANTT ultrapassou o tempo normal. Recarregando o pedido para confirmar a alteração antes de continuar.",
                 OperationStatus.Information,
                 vehicle);
             for (var reloadAttempt = 1; reloadAttempt <= MaximumVehicleProcessingAttempts; reloadAttempt++)
@@ -6520,6 +6638,7 @@ public partial class RntrcPortalWindow : Window
     {
         try
         {
+            _portalAvailabilityRetryCount = 0;
             ReportStatus("Tentando abrir novamente o acesso oficial do RNTRC.");
             await EnsureBrowserInitializedAsync();
 
