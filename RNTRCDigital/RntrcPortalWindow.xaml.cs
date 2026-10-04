@@ -606,7 +606,13 @@ public partial class RntrcPortalWindow : Window
             }
 
             PortalWebView.CoreWebView2.Stop();
-            PortalWebView.CoreWebView2.Navigate(PortalUrl);
+            var environment = await RntrcBrowserSession.GetEnvironmentAsync();
+            var request = environment.CreateWebResourceRequest(
+                PortalUrl,
+                "GET",
+                null,
+                "Cache-Control: no-cache\r\nPragma: no-cache");
+            PortalWebView.CoreWebView2.NavigateWithWebResourceRequest(request);
         }
         catch (Exception ex)
         {
