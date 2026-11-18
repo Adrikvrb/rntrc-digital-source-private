@@ -1,6 +1,6 @@
 # Distribuição e atualização automática
 
-O aplicativo usa Velopack para instalação e atualização. Cada computador deve executar `Instalar-Coopertral-RNTRC.exe` somente na primeira instalação. Esse instalador verifica se o OneDrive está presente, oferece o download oficial da Microsoft quando necessário e contém internamente o Setup do aplicativo. Depois disso, uma tela de carregamento verifica a origem central em toda abertura. Quando encontra uma versão mais nova, ela é baixada, instalada e o aplicativo é reaberto automaticamente, sem depender de um botão na tela principal.
+O aplicativo usa Velopack para instalação e atualização. Cada computador deve executar `Instalar-Coopertral-RNTRC.exe` somente na primeira instalação. Esse instalador verifica se o OneDrive está presente e contém uma cópia oficial assinada do instalador da Microsoft, além do Setup do aplicativo. Depois disso, uma tela de carregamento verifica a origem central em toda abertura. Quando encontra uma versão mais nova, ela é baixada, instalada e o aplicativo é reaberto automaticamente, sem depender de um botão na tela principal.
 
 ## Origem central configurada
 
@@ -33,10 +33,10 @@ O script cria os pacotes, publica o GitHub Release e inclui `Instalar-Coopertral
 Depois de ajustar o código — por exemplo, se a ANTT mudar um campo — aumente a versão e execute novamente:
 
 ```powershell
-.\Publicar-Atualizacao.ps1 -Versao 1.0.21
+.\Publicar-Atualizacao.ps1 -Versao 1.0.21 -SomenteAtualizacao
 ```
 
-Não é necessário copiar arquivos manualmente. Na próxima abertura, as instalações existentes encontrarão a versão publicada, farão a atualização e reabrirão o aplicativo automaticamente.
+O modo `-SomenteAtualizacao` não baixa nem incorpora novamente o OneDrive e não recria o instalador completo. Não é necessário copiar arquivos manualmente. Na próxima abertura, as instalações existentes encontrarão a versão publicada, farão a atualização e reabrirão o aplicativo automaticamente. Omita essa opção apenas quando quiser gerar também um novo instalador para computadores novos.
 
 ## Assinatura e controle
 

@@ -23,7 +23,7 @@
                         <TextBlock FontSize="18" FontWeight="Bold" Text="Análise de movimentação dos veículos" />
                         <TextBlock Margin="0,5,20,0" FontSize="11" Foreground="{StaticResource MutedText}"
                                    TextWrapping="Wrap"
-                                   Text="Ranking por inclusões/retornos, exclusões solicitadas e saídas não previstas detectadas nos extratos." />
+                                   Text="Ranking por inclusões/retornos, entradas externas, exclusões solicitadas e saídas não previstas detectadas nos extratos." />
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
                         <StackPanel Margin="0,0,10,0">
@@ -113,6 +113,8 @@
                                                 <TextBlock Margin="0,6,0,0" FontSize="10" TextWrapping="Wrap">
                                                     <Run Foreground="#1268A8" FontWeight="Bold" Text="{Binding InclusionCount, Mode=OneWay}" />
                                                     <Run Text=" retorno(s)  •  " />
+                                                    <Run Foreground="#1268A8" FontWeight="Bold" Text="{Binding UnexpectedEntryCount, Mode=OneWay}" />
+                                                    <Run Text=" entrada(s) externa(s)  •  " />
                                                     <Run Foreground="{StaticResource DangerBrush}" FontWeight="Bold" Text="{Binding ExclusionCount, Mode=OneWay}" />
                                                     <Run Text=" exclusão(ões)  •  " />
                                                     <Run Foreground="#A35A00" FontWeight="Bold" Text="{Binding UnexpectedExitCount, Mode=OneWay}" />
@@ -173,6 +175,9 @@
                                                             </DataTrigger>
                                                             <DataTrigger Binding="{Binding KindLabel}" Value="SAÍDA NÃO PREVISTA">
                                                                 <Setter Property="Background" Value="#FFF0D8" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding KindLabel}" Value="ENTRADA NÃO PREVISTA">
+                                                                <Setter Property="Background" Value="#E8F2FA" />
                                                             </DataTrigger>
                                                         </Style.Triggers>
                                                     </Style>

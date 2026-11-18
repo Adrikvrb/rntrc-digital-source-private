@@ -416,6 +416,10 @@ public sealed class OutlookEmailService
         }
 
         var additions = audit.DetectedAdditions ?? [];
+        var expectedAdditions = audit.ExpectedAdditions ?? [];
+        var unexpectedAdditions = audit.UnexpectedAdditions ?? [];
+        var hasAdditionClassification =
+            audit.ExpectedAdditions is not null && audit.UnexpectedAdditions is not null;
         var totalRemovals = audit.DetectedRemovalCount ?? (audit.ExpectedRemovals.Count + audit.UnexpectedRemovals.Count);
         var previousCount = audit.PreviousVehicleCount.ToString("N0", culture);
         var details =
@@ -427,28 +431,37 @@ public sealed class OutlookEmailService
             details +=
                 $"<div style=\"margin:0;line-height:1.45;color:#4F5358;\">{audit.ExpectedRemovals.Count} retirada(s) correspondem a exclusões concluídas neste pedido.</div>";
         }
-        if (additions.Count > 0)
+        if (expectedAdditions.Count > 0)
+        {
+            details +=
+                $"<div style=\"margin:0;line-height:1.45;color:#4F5358;\">{expectedAdditions.Count} entrada(s) correspondem a inclusões concluídas neste pedido.</div>";
+        }
+        else if (additions.Count > 0 && !hasAdditionClassification)
         {
             details +=
                 "<div style=\"margin:6px 0 2px 0;line-height:1.45;color:#4F5358;\">" +
-                "As entradas aparecem apenas na conciliação numérica. As placas incluídas por este pedido " +
-                "já estão identificadas no resumo acima, sem repetir alterações feitas por outro usuário.</div>";
-        }
-        if (audit.UnexpectedRemovals.Count == 0)
-        {
-            details +=
-                "<div style=\"margin:6px 0 16px 0;line-height:1.45;color:#18794E;font-weight:700;\">Nenhuma retirada externa foi identificada desde o extrato anterior.</div>";
-            return heading + coverageWarning + details;
+                "As entradas deste comparativo foram preservadas apenas na conciliação numérica porque o registro foi criado por uma versão anterior.</div>";
         }
 
-        var removals = string.Join(
-            string.Empty,
-            audit.UnexpectedRemovals.Select(vehicle =>
-                "<div style=\"margin:0;line-height:1.45;color:#C62828;font-weight:700;\">" +
-                $"RETIRADA NÃO PREVISTA - PLACA {WebUtility.HtmlEncode(vehicle.Plate)} - RENAVAN {WebUtility.HtmlEncode(vehicle.Renavam)}</div>"));
-        return heading + coverageWarning + details +
-               "<div style=\"margin:6px 0 2px 0;color:#C62828;font-weight:700;\">ATENÇÃO: PLACAS QUE NÃO CONSTAM MAIS NA FROTA</div>" +
-               $"<div style=\"margin:0 0 16px 0;\">{removals}</div>";
+        var additionsSection = unexpectedAdditions.Count == 0
+            ? hasAdditionClassification
+                ? "<div style=\"margin:6px 0 2px 0;line-height:1.45;color:#18794E;font-weight:700;\">Nenhuma entrada externa foi identificada desde o extrato anterior.</div>"
+                : string.Empty
+            : "<div style=\"margin:6px 0 2px 0;color:#1268A8;font-weight:700;\">ATENÇÃO: PLACAS QUE PASSARAM A CONSTAR NA FROTA SEM INCLUSÃO NESTE PEDIDO</div>" +
+              "<div style=\"margin:0 0 8px 0;\">" +
+              string.Join(string.Empty, unexpectedAdditions.Select(vehicle =>
+                  "<div style=\"margin:0;line-height:1.45;color:#1268A8;font-weight:700;\">" +
+                  $"ENTRADA NÃO PREVISTA - PLACA {WebUtility.HtmlEncode(vehicle.Plate)} - RENAVAN {WebUtility.HtmlEncode(vehicle.Renavam)}</div>")) +
+              "</div>";
+        var removalsSection = audit.UnexpectedRemovals.Count == 0
+            ? "<div style=\"margin:6px 0 16px 0;line-height:1.45;color:#18794E;font-weight:700;\">Nenhuma retirada externa foi identificada desde o extrato anterior.</div>"
+            : "<div style=\"margin:6px 0 2px 0;color:#C62828;font-weight:700;\">ATENÇÃO: PLACAS QUE NÃO CONSTAM MAIS NA FROTA</div>" +
+              "<div style=\"margin:0 0 16px 0;\">" +
+              string.Join(string.Empty, audit.UnexpectedRemovals.Select(vehicle =>
+                  "<div style=\"margin:0;line-height:1.45;color:#C62828;font-weight:700;\">" +
+                  $"RETIRADA NÃO PREVISTA - PLACA {WebUtility.HtmlEncode(vehicle.Plate)} - RENAVAN {WebUtility.HtmlEncode(vehicle.Renavam)}</div>")) +
+              "</div>";
+        return heading + coverageWarning + details + additionsSection + removalsSection;
     }
     private static string BuildFleetAuditPlainText(RntrcFleetAuditResult? audit)
     {
@@ -478,6 +491,10 @@ public sealed class OutlookEmailService
         else
         {
             var additions = audit.DetectedAdditions ?? [];
+            var expectedAdditions = audit.ExpectedAdditions ?? [];
+            var unexpectedAdditions = audit.UnexpectedAdditions ?? [];
+            var hasAdditionClassification =
+                audit.ExpectedAdditions is not null && audit.UnexpectedAdditions is not null;
             var totalRemovals = audit.DetectedRemovalCount ?? (audit.ExpectedRemovals.Count + audit.UnexpectedRemovals.Count);
             lines.Add(
                 $"Veículos conferidos: {audit.CurrentVehicleCount.ToString("N0", culture)} " +
@@ -490,11 +507,24 @@ public sealed class OutlookEmailService
             {
                 lines.Add($"{audit.ExpectedRemovals.Count} retirada(s) correspondem a exclusões concluídas neste pedido.");
             }
-            if (additions.Count > 0)
+            if (expectedAdditions.Count > 0)
             {
-                lines.Add(
-                    "As entradas aparecem apenas na conciliação numérica. As placas incluídas por este pedido " +
-                    "já estão identificadas no resumo acima, sem repetir alterações feitas por outro usuário.");
+                lines.Add($"{expectedAdditions.Count} entrada(s) correspondem a inclusões concluídas neste pedido.");
+            }
+            else if (additions.Count > 0 && !hasAdditionClassification)
+            {
+                lines.Add("As entradas deste comparativo foram preservadas apenas na conciliação numérica porque o registro foi criado por uma versão anterior.");
+            }
+            if (unexpectedAdditions.Count == 0)
+            {
+                if (hasAdditionClassification)
+                    lines.Add("Nenhuma entrada externa foi identificada desde o extrato anterior.");
+            }
+            else
+            {
+                lines.Add("ATENÇÃO: PLACAS QUE PASSARAM A CONSTAR NA FROTA SEM INCLUSÃO NESTE PEDIDO");
+                lines.AddRange(unexpectedAdditions.Select(vehicle =>
+                    $"ENTRADA NÃO PREVISTA - PLACA {vehicle.Plate} - RENAVAN {vehicle.Renavam}"));
             }
             if (audit.UnexpectedRemovals.Count == 0)
             {

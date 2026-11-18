@@ -5502,6 +5502,7 @@ public partial class RntrcPortalWindow : Window
             // A pendência existe antes da auditoria e de qualquer chamada ao provedor.
             new EmailDeliveryStore().Save(PendingEmail);
             FleetAuditPreparation? preparation = null;
+            var fleetMovementHistoryMessage = string.Empty;
             if (sendWithoutAttachment)
             {
                 if (_cooperadoRequests.Count == 0)
@@ -5535,6 +5536,11 @@ public partial class RntrcPortalWindow : Window
                 PendingEmail.FleetSnapshot = preparation.Snapshot;
                 PendingEmail.FleetSnapshotCommitted = preparation.SnapshotCommitted;
                 new EmailDeliveryStore().Save(PendingEmail);
+                // O registro pertence à comparação do extrato, não ao provedor
+                // de e-mail. Assim, uma falha do Outlook/Gmail não faz a movimentação
+                // desaparecer depois que a fotografia da frota já foi atualizada.
+                fleetMovementHistoryMessage =
+                    await SaveUnexpectedFleetMovementHistoryAsync(preparation.Result);
             }
 
             var deliveryService = new EmailDeliveryService();
@@ -5561,6 +5567,8 @@ public partial class RntrcPortalWindow : Window
             var message = result.Message;
             if (!string.IsNullOrWhiteSpace(preparation?.SnapshotCommitMessage))
                 message += " " + preparation.SnapshotCommitMessage;
+            if (!string.IsNullOrWhiteSpace(fleetMovementHistoryMessage))
+                message += " " + fleetMovementHistoryMessage;
             // Nunca recorrer a outro provedor quando o Outlook pode ter aceitado o envio.
             if (!EmailSent && !result.AcceptanceUncertain && _allowGmailBrowserFallback &&
                 result.FailureKind is OutlookFailureKind.NotInstalled or OutlookFailureKind.NoProfile or OutlookFailureKind.Temporary)
@@ -5602,7 +5610,6 @@ public partial class RntrcPortalWindow : Window
                 new EmailDeliveryStore().Save(PendingEmail);
                 if (preparation is not null && ExtractAttachedToEmail)
                 {
-                    message += " " + await SaveUnexpectedFleetRemovalHistoryAsync(preparation.Result);
                     if (preparation.Snapshot is not null && !PendingEmail.FleetSnapshotCommitted)
                     {
                         var commit = await _fleetExtractAuditService.CommitDetailedAsync(preparation.Snapshot);
@@ -5675,14 +5682,16 @@ public partial class RntrcPortalWindow : Window
             ? "A ANTT não disponibilizou o comprovante PDF das alterações. Este e-mail contém o resultado textual das tentativas de inclusão e exclusão de cooperados."
             : MissingFleetExtractEmailWarning;
 
-    private async Task<string> SaveUnexpectedFleetRemovalHistoryAsync(RntrcFleetAuditResult audit)
+    private async Task<string> SaveUnexpectedFleetMovementHistoryAsync(RntrcFleetAuditResult audit)
     {
-        if (!audit.Parsed || audit.UnexpectedRemovals.Count == 0)
+        var unexpectedAdditions = audit.UnexpectedAdditions ?? [];
+        if (!audit.Parsed ||
+            (audit.UnexpectedRemovals.Count == 0 && unexpectedAdditions.Count == 0))
         {
             return string.Empty;
         }
 
-        var saved = 0;
+        var savedRemovals = 0;
         foreach (var vehicle in audit.UnexpectedRemovals)
         {
             try
@@ -5697,17 +5706,51 @@ public partial class RntrcPortalWindow : Window
                     GovUserName: string.IsNullOrWhiteSpace(AuthenticatedGovUserName)
                         ? "Conta gov.br"
                         : AuthenticatedGovUserName));
-                saved++;
+                savedRemovals++;
             }
             catch
             {
-                // O envio do extrato já foi concluído; a falha de histórico não deve invalidar o e-mail.
+                // A auditoria e o envio continuam válidos mesmo se este item não puder ser persistido agora.
             }
         }
 
-        return saved == audit.UnexpectedRemovals.Count
-            ? $"{saved} saída(s) não prevista(s) registrada(s) individualmente no histórico."
-            : $"{saved} de {audit.UnexpectedRemovals.Count} saída(s) não prevista(s) foram registradas no histórico.";
+        var savedAdditions = 0;
+        foreach (var vehicle in unexpectedAdditions)
+        {
+            try
+            {
+                await _historyStorageService.SaveAsync(new OperationRecord(
+                    vehicle.Plate,
+                    "Entrada não prevista",
+                    DateTime.Now,
+                    OperationStatus.Success,
+                    "Entrada não prevista confirmada pela comparação: a placa passou a constar no extrato da frota sem corresponder a uma inclusão concluída neste pedido.",
+                    Renavam: vehicle.Renavam,
+                    GovUserName: string.IsNullOrWhiteSpace(AuthenticatedGovUserName)
+                        ? "Conta gov.br"
+                        : AuthenticatedGovUserName));
+                savedAdditions++;
+            }
+            catch
+            {
+                // A auditoria e o envio continuam válidos mesmo se este item não puder ser persistido agora.
+            }
+        }
+
+        var messages = new List<string>();
+        if (audit.UnexpectedRemovals.Count > 0)
+        {
+            messages.Add(savedRemovals == audit.UnexpectedRemovals.Count
+                ? $"{savedRemovals} saída(s) não prevista(s) registrada(s) individualmente no histórico."
+                : $"{savedRemovals} de {audit.UnexpectedRemovals.Count} saída(s) não prevista(s) foram registradas no histórico.");
+        }
+        if (unexpectedAdditions.Count > 0)
+        {
+            messages.Add(savedAdditions == unexpectedAdditions.Count
+                ? $"{savedAdditions} entrada(s) não prevista(s) registrada(s) individualmente no histórico."
+                : $"{savedAdditions} de {unexpectedAdditions.Count} entrada(s) não prevista(s) foram registradas no histórico.");
+        }
+        return string.Join(" ", messages);
     }
 
     private static string BuildFleetAuditHistorySummary(RntrcFleetAuditResult audit)
@@ -5723,10 +5766,12 @@ public partial class RntrcPortalWindow : Window
         }
 
         var additions = audit.DetectedAdditions?.Count ?? 0;
+        var unexpectedAdditions = audit.UnexpectedAdditions?.Count ?? 0;
         var removals = audit.DetectedRemovalCount ??
             (audit.ExpectedRemovals.Count + audit.UnexpectedRemovals.Count);
         return $"Conferência geral: {audit.PreviousVehicleCount} + {additions} entrada(s) - " +
                $"{removals} saída(s) = {audit.CurrentVehicleCount} veículos; " +
+               $"{unexpectedAdditions} entrada(s) externa(s) e " +
                $"{audit.UnexpectedRemovals.Count} retirada(s) externa(s) detectada(s).";
     }
 

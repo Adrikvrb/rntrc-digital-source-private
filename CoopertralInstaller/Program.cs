@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 
 namespace CoopertralInstaller;
 
@@ -26,130 +27,138 @@ internal static class Program
     private const int IdYes = 6;
     private const int ErrorCancelled = 1223;
 
+    internal static string InstallationRoot => GetInstallationRoot();
+
     [STAThread]
-    private static async Task<int> Main(string[] args)
+    private static int Main(string[] args)
     {
-        var bootstrapLogPath = CreateBootstrapLogPath();
+        ApplicationConfiguration.Initialize();
         var repairMode = DedicatedReinstaller || args.Any(argument =>
             string.Equals(argument, RepairArgument, StringComparison.OrdinalIgnoreCase));
-        var callerProcessId = ReadProcessIdArgument(args);
+        var context = new InstallerRunContext(
+            repairMode,
+            ReadProcessIdArgument(args),
+            Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "atual",
+            CreateBootstrapLogPath());
+
+        using var wizard = new InstallerWizardForm(context);
+        Application.Run(wizard);
+        return wizard.ExitCode;
+    }
+
+    internal static bool IsOneDriveAvailable() => IsOneDriveInstalled();
+
+    internal static async Task<InstallerOutcome> RunInstallationAsync(
+        InstallerRunContext context,
+        bool installOneDrive,
+        IProgress<InstallerProgressInfo> progress)
+    {
         string? oneDriveExecutableToRestart = null;
+        string? warning = null;
         WriteLog(
-            bootstrapLogPath,
-            repairMode ? "Reparo automático iniciado." : "Instalação iniciada.");
+            context.LogPath,
+            context.RepairMode ? "Reparo automático iniciado." : "Instalação iniciada.");
 
         try
         {
-            if (DedicatedReinstaller)
+            progress.Report(new InstallerProgressInfo(
+                5,
+                "Preparando a instalação",
+                "Validando os arquivos e o ambiente deste computador."));
+
+            if (context.RepairMode)
             {
-                var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "atual";
-                var answer = MessageBoxW(
-                    IntPtr.Zero,
-                    $"Reinstalar o Coopertral RNTRC Digital (versão {version})?\n\n" +
-                    "O programa e o OneDrive serão fechados temporariamente. " +
-                    "A instalação anterior será substituída. " +
-                    "Os arquivos do OneDrive e os dados compartilhados serão preservados.\n\n" +
-                    "Deseja continuar?",
-                    "Reinstalação Coopertral RNTRC",
-                    MbYesNo | MbIconInformation);
-                if (answer != IdYes)
-                {
-                    WriteLog(bootstrapLogPath, "Reinstalação cancelada antes de alterar arquivos.");
-                    return 0;
-                }
+                progress.Report(new InstallerProgressInfo(
+                    12,
+                    "Fechando os componentes em uso",
+                    "O aplicativo e o OneDrive serão pausados somente durante o reparo."));
+                await WaitForCallerExitAsync(context.CallerProcessId, context.LogPath);
+                await StopInstalledApplicationProcessesAsync(context.LogPath);
+                oneDriveExecutableToRestart = await StopOneDriveForRepairAsync(context.LogPath);
+
+                progress.Report(new InstallerProgressInfo(
+                    26,
+                    "Removendo a instalação anterior",
+                    "O histórico, as configurações e os arquivos compartilhados serão preservados."));
+                await RemoveExistingInstallationAsync(context.LogPath);
             }
 
-            if (repairMode)
+            if (!IsOneDriveInstalled() && installOneDrive)
             {
-                await WaitForCallerExitAsync(callerProcessId, bootstrapLogPath);
-                await StopInstalledApplicationProcessesAsync(bootstrapLogPath);
-                oneDriveExecutableToRestart = await StopOneDriveForRepairAsync(bootstrapLogPath);
-                await RemoveExistingInstallationAsync(bootstrapLogPath);
-            }
-
-            if (!IsOneDriveInstalled())
-            {
-                var answer = MessageBoxW(
-                    IntPtr.Zero,
-                    "O Microsoft OneDrive não foi encontrado. Ele é necessário para compartilhar o histórico entre os computadores.\n\nDeseja baixar e instalar o OneDrive oficial da Microsoft agora?",
-                    "Instalação Coopertral RNTRC",
-                    MbYesNo | MbIconInformation);
-
-                if (answer == IdYes)
-                {
-                    try
-                    {
-                        await InstallOneDriveAsync(bootstrapLogPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        WriteLog(bootstrapLogPath, "Falha ao preparar o OneDrive. A instalação do aplicativo continuará.", ex);
-                        MessageBoxW(
-                            IntPtr.Zero,
-                            "Não foi possível instalar o OneDrive automaticamente. " +
-                            "O Coopertral RNTRC será instalado normalmente e essa configuração poderá ser concluída na primeira abertura.\n\n" +
-                            $"Detalhes foram salvos em:\n{bootstrapLogPath}",
-                            "Instalação Coopertral RNTRC",
-                            MbOk | MbIconWarning);
-                    }
-                }
-            }
-
-            if (!IsOneDriveInstalled())
-            {
+                progress.Report(new InstallerProgressInfo(
+                    38,
+                    "Preparando o Microsoft OneDrive",
+                    "Usando a cópia oficial assinada que acompanha este instalador."));
                 try
                 {
-                    OfferQuickAssist(
-                        "O OneDrive ainda não foi reconhecido neste computador. " +
-                        "Se você estiver em contato com o suporte autorizado da Coopertral, a Assistência Rápida pode ser usada para concluir esta etapa.");
+                    await InstallOneDriveAsync(context.LogPath);
                 }
                 catch (Exception ex)
                 {
-                    WriteLog(bootstrapLogPath, "A Assistência Rápida não pôde ser aberta. A instalação do aplicativo continuará.", ex);
+                    warning =
+                        "O aplicativo foi instalado, mas o OneDrive não pôde ser preparado automaticamente. " +
+                        "Essa etapa poderá ser concluída na primeira abertura.";
+                    WriteLog(
+                        context.LogPath,
+                        "Falha ao preparar o OneDrive. A instalação do aplicativo continuará.",
+                        ex);
                 }
             }
 
-            await RunEmbeddedApplicationSetupAsync(bootstrapLogPath);
-            RestartOneDriveAfterRepair(oneDriveExecutableToRestart, bootstrapLogPath);
+            if (!IsOneDriveInstalled() && warning is null)
+            {
+                warning =
+                    "O OneDrive ainda não está disponível. Na primeira abertura, conclua sua instalação e vincule a pasta compartilhada do histórico.";
+            }
+
+            progress.Report(new InstallerProgressInfo(
+                58,
+                context.RepairMode ? "Reinstalando o aplicativo" : "Instalando o aplicativo",
+                "Copiando os componentes do Coopertral RNTRC Digital para o perfil deste usuário."));
+            await RunEmbeddedApplicationSetupAsync(context.LogPath);
+
+            progress.Report(new InstallerProgressInfo(
+                92,
+                "Finalizando",
+                "Conferindo a instalação e restaurando os componentes temporariamente pausados."));
+            RestartOneDriveAfterRepair(oneDriveExecutableToRestart, context.LogPath);
             oneDriveExecutableToRestart = null;
+
+            var successMessage = context.RepairMode
+                ? "O Coopertral RNTRC Digital foi reparado com sucesso. Seus dados compartilhados foram preservados."
+                : "O Coopertral RNTRC Digital foi instalado com sucesso.";
             WriteLog(
-                bootstrapLogPath,
-                repairMode
+                context.LogPath,
+                context.RepairMode
                     ? "Reparo automático concluído com sucesso."
                     : "Instalação concluída com sucesso.");
-            if (repairMode)
-            {
-                MessageBoxW(
-                    IntPtr.Zero,
-                    "O Coopertral RNTRC Digital foi reinstalado com sucesso.\n\n" +
-                    "O OneDrive e os dados compartilhados foram preservados. Abra o programa normalmente.",
-                    DedicatedReinstaller ? "Reinstalação concluída" : "Reparo concluído",
-                    MbOk | MbIconInformation);
-            }
-            return 0;
+            progress.Report(new InstallerProgressInfo(100, "Concluído", successMessage));
+            return new InstallerOutcome(
+                true,
+                successMessage,
+                context.LogPath,
+                IsOneDriveInstalled(),
+                warning);
         }
         catch (Exception ex)
         {
             WriteLog(
-                bootstrapLogPath,
-                repairMode
+                context.LogPath,
+                context.RepairMode
                     ? "Falha ao concluir o reparo automático."
                     : "Falha ao concluir a instalação.",
                 ex);
-            MessageBoxW(
-                IntPtr.Zero,
-                (repairMode
-                    ? "Não foi possível concluir o reparo:\n\n"
-                    : "Não foi possível concluir a instalação:\n\n") +
-                ex.Message +
-                $"\n\nRelatório técnico:\n{bootstrapLogPath}",
-                repairMode ? "Reparo Coopertral RNTRC" : "Instalação Coopertral RNTRC",
-                MbOk | MbIconError);
-            return 1;
+            return new InstallerOutcome(
+                false,
+                (context.RepairMode
+                    ? "Não foi possível concluir o reparo: "
+                    : "Não foi possível concluir a instalação: ") + ex.Message,
+                context.LogPath,
+                IsOneDriveInstalled());
         }
         finally
         {
-            RestartOneDriveAfterRepair(oneDriveExecutableToRestart, bootstrapLogPath);
+            RestartOneDriveAfterRepair(oneDriveExecutableToRestart, context.LogPath);
         }
     }
 
@@ -486,6 +495,121 @@ internal static class Program
         }
     }
 
+    internal static void ConfigureDesktopShortcut(bool createShortcut)
+    {
+        var desktopDirectory = Environment.GetFolderPath(
+            Environment.SpecialFolder.DesktopDirectory);
+        var shortcutPath = Path.Combine(
+            desktopDirectory,
+            "Coopertral RNTRC Digital.lnk");
+
+        if (!createShortcut)
+        {
+            if (File.Exists(shortcutPath))
+            {
+                File.Delete(shortcutPath);
+            }
+
+            return;
+        }
+
+        var executablePath = GetInstalledExecutablePath();
+        if (!File.Exists(executablePath))
+        {
+            throw new FileNotFoundException(
+                "O executável instalado não foi encontrado para a criação do atalho.",
+                executablePath);
+        }
+
+        var shellType = Type.GetTypeFromProgID("WScript.Shell")
+            ?? throw new InvalidOperationException(
+                "O componente do Windows responsável pela criação do atalho não está disponível.");
+        object? shell = null;
+        object? shortcut = null;
+        try
+        {
+            shell = Activator.CreateInstance(shellType)
+                ?? throw new InvalidOperationException(
+                    "Não foi possível iniciar o componente de atalhos do Windows.");
+            shortcut = shellType.InvokeMember(
+                "CreateShortcut",
+                BindingFlags.InvokeMethod,
+                binder: null,
+                target: shell,
+                args: new object[] { shortcutPath });
+            if (shortcut is null)
+            {
+                throw new InvalidOperationException(
+                    "O Windows não retornou um atalho válido.");
+            }
+
+            var shortcutType = shortcut.GetType();
+            shortcutType.InvokeMember(
+                "TargetPath",
+                BindingFlags.SetProperty,
+                binder: null,
+                target: shortcut,
+                args: new object[] { executablePath });
+            shortcutType.InvokeMember(
+                "WorkingDirectory",
+                BindingFlags.SetProperty,
+                binder: null,
+                target: shortcut,
+                args: new object[] { GetInstallationRoot() });
+            shortcutType.InvokeMember(
+                "Description",
+                BindingFlags.SetProperty,
+                binder: null,
+                target: shortcut,
+                args: new object[] { "Coopertral RNTRC Digital" });
+            shortcutType.InvokeMember(
+                "IconLocation",
+                BindingFlags.SetProperty,
+                binder: null,
+                target: shortcut,
+                args: new object[] { executablePath + ",0" });
+            shortcutType.InvokeMember(
+                "Save",
+                BindingFlags.InvokeMethod,
+                binder: null,
+                target: shortcut,
+                args: null);
+        }
+        finally
+        {
+            if (shortcut is not null && Marshal.IsComObject(shortcut))
+            {
+                Marshal.FinalReleaseComObject(shortcut);
+            }
+
+            if (shell is not null && Marshal.IsComObject(shell))
+            {
+                Marshal.FinalReleaseComObject(shell);
+            }
+        }
+    }
+
+    internal static void LaunchInstalledApplication()
+    {
+        var executablePath = GetInstalledExecutablePath();
+        if (!File.Exists(executablePath))
+        {
+            throw new FileNotFoundException(
+                "O executável instalado não foi encontrado.",
+                executablePath);
+        }
+
+        _ = Process.Start(new ProcessStartInfo(executablePath)
+        {
+            WorkingDirectory = GetInstallationRoot(),
+            UseShellExecute = true
+        }) ?? throw new InvalidOperationException(
+            "O aplicativo não pôde ser iniciado.");
+    }
+
+    private static string GetInstalledExecutablePath() =>
+        Path.Combine(GetInstallationRoot(), "Coopertral.RNTRCDigital.exe");
+
     private static string? FindOneDriveExecutable()
     {
         var candidates = new[]
@@ -502,32 +626,23 @@ internal static class Program
         var temporaryDirectory = Path.Combine(Path.GetTempPath(), "CoopertralRNTRCSetup");
         Directory.CreateDirectory(temporaryDirectory);
         var installerPath = Path.Combine(temporaryDirectory, "OneDriveSetup.exe");
-        WriteLog(bootstrapLogPath, "Baixando o instalador oficial do OneDrive.");
-
-        using var handler = new HttpClientHandler
+        await using var embeddedOneDriveSetup = Assembly.GetExecutingAssembly()
+            .GetManifestResourceStream("MicrosoftOneDriveSetup.exe");
+        if (embeddedOneDriveSetup is not null)
         {
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 10
-        };
-        using var client = new HttpClient(handler)
-        {
-            Timeout = TimeSpan.FromMinutes(5)
-        };
-        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("CoopertralRNTRCSetup", "1.0"));
-
-        using var response = await client.GetAsync(OneDriveDownloadAddress, HttpCompletionOption.ResponseHeadersRead);
-        response.EnsureSuccessStatusCode();
-        var finalAddress = response.RequestMessage?.RequestUri
-            ?? throw new InvalidOperationException("A Microsoft não retornou o endereço do instalador do OneDrive.");
-        if (!IsMicrosoftDownloadHost(finalAddress.Host))
-        {
-            throw new InvalidOperationException("O download do OneDrive foi redirecionado para um endereço não reconhecido.");
+            WriteLog(
+                bootstrapLogPath,
+                "Extraindo a cópia oficial incorporada do instalador do OneDrive.");
+            await using var destination = new FileStream(
+                installerPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None);
+            await embeddedOneDriveSetup.CopyToAsync(destination);
         }
-
-        await using (var source = await response.Content.ReadAsStreamAsync())
-        await using (var destination = new FileStream(installerPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        else
         {
-            await source.CopyToAsync(destination);
+            await DownloadOneDriveSetupAsync(installerPath, bootstrapLogPath);
         }
 
         var process = Process.Start(new ProcessStartInfo(installerPath, "/silent")
@@ -543,22 +658,58 @@ internal static class Program
             WriteLog(bootstrapLogPath, $"Instalador do OneDrive encerrado com o código {process.ExitCode}.");
             if (process.ExitCode != 0 && !IsOneDriveInstalled())
             {
-                MessageBoxW(
-                    IntPtr.Zero,
-                    "O OneDrive não confirmou a instalação. O aplicativo será instalado normalmente e poderá concluir essa etapa na primeira abertura.",
-                    "Instalação Coopertral RNTRC",
-                    MbOk | MbIconWarning);
+                throw new InvalidOperationException(
+                    $"O instalador do OneDrive encerrou com o código {process.ExitCode} e a instalação não foi reconhecida.");
             }
         }
         catch (OperationCanceledException)
         {
             WriteLog(bootstrapLogPath, "O instalador do OneDrive excedeu o tempo de espera de cinco minutos.");
-            MessageBoxW(
-                IntPtr.Zero,
-                "A instalação do OneDrive ainda está em andamento. O aplicativo continuará sendo instalado; conclua qualquer janela da Microsoft que estiver aberta.",
-                "Instalação Coopertral RNTRC",
-                MbOk | MbIconInformation);
+            throw new TimeoutException(
+                "A instalação do OneDrive excedeu o tempo de espera. Conclua qualquer janela da Microsoft que ainda esteja aberta.");
         }
+    }
+
+    private static async Task DownloadOneDriveSetupAsync(
+        string installerPath,
+        string bootstrapLogPath)
+    {
+        WriteLog(
+            bootstrapLogPath,
+            "A cópia incorporada não está disponível; baixando o instalador oficial do OneDrive.");
+
+        using var handler = new HttpClientHandler
+        {
+            AllowAutoRedirect = true,
+            MaxAutomaticRedirections = 10
+        };
+        using var client = new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromMinutes(5)
+        };
+        client.DefaultRequestHeaders.UserAgent.Add(
+            new ProductInfoHeaderValue("CoopertralRNTRCSetup", "1.0"));
+
+        using var response = await client.GetAsync(
+            OneDriveDownloadAddress,
+            HttpCompletionOption.ResponseHeadersRead);
+        response.EnsureSuccessStatusCode();
+        var finalAddress = response.RequestMessage?.RequestUri
+            ?? throw new InvalidOperationException(
+                "A Microsoft não retornou o endereço do instalador do OneDrive.");
+        if (!IsMicrosoftDownloadHost(finalAddress.Host))
+        {
+            throw new InvalidOperationException(
+                "O download do OneDrive foi redirecionado para um endereço não reconhecido.");
+        }
+
+        await using var source = await response.Content.ReadAsStreamAsync();
+        await using var destination = new FileStream(
+            installerPath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None);
+        await source.CopyToAsync(destination);
     }
 
     private static async Task RunEmbeddedApplicationSetupAsync(string bootstrapLogPath)
@@ -581,6 +732,7 @@ internal static class Program
         {
             UseShellExecute = true
         };
+        startInfo.ArgumentList.Add("--silent");
         startInfo.ArgumentList.Add("--verbose");
         startInfo.ArgumentList.Add("--log");
         startInfo.ArgumentList.Add(velopackLogPath);
@@ -678,7 +830,7 @@ internal static class Program
             MbOk | MbIconInformation);
     }
 
-    private static void OpenQuickAssist()
+    internal static void OpenQuickAssist()
     {
         try
         {

@@ -71,11 +71,13 @@ public partial class VehicleAnalysisView : UserControl
             }
 
             var inclusions = report.Summaries.Sum(summary => summary.InclusionCount);
+            var unexpectedEntries = report.Summaries.Sum(summary => summary.UnexpectedEntryCount);
             var exclusions = report.Summaries.Sum(summary => summary.ExclusionCount);
             var unexpected = report.Summaries.Sum(summary => summary.UnexpectedExitCount);
             SummaryText.Text =
                 $"{report.Summaries.Count} placa(s)  •  {inclusions} inclusão(ões)/retorno(s)  •  " +
-                $"{exclusions} exclusão(ões)  •  {unexpected} saída(s) não prevista(s)";
+                $"{unexpectedEntries} entrada(s) externa(s)  •  {exclusions} exclusão(ões)  •  " +
+                $"{unexpected} saída(s) não prevista(s)";
             SummaryText.Foreground = report.Events.Count == 0
                 ? (Brush)FindResource("MutedText")
                 : (Brush)FindResource("SuccessBrush");
@@ -138,7 +140,8 @@ public partial class VehicleAnalysisView : UserControl
 
         TimelineTitleText.Text = $"{summary.Plate} • {summary.RenavamLabel}";
         TimelineSummaryText.Text =
-            $"{summary.InclusionCount} inclusão(ões)/retorno(s) • {summary.ExclusionCount} exclusão(ões) • " +
+            $"{summary.InclusionCount} inclusão(ões)/retorno(s) • {summary.UnexpectedEntryCount} entrada(s) externa(s) • " +
+            $"{summary.ExclusionCount} exclusão(ões) • " +
             $"{summary.UnexpectedExitCount} saída(s) não prevista(s)";
         foreach (var movement in summary.Events)
         {

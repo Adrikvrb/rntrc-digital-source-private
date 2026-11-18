@@ -65,6 +65,10 @@ public partial class MainWindow : Window
     private bool _updateRestartRequested;
     private bool _updateRestartLoopActive;
     private bool _isApplyingUpdate;
+    private bool _sharedDatabaseReady;
+    private bool _historyConnectionRepairOpen;
+    private string? _validatedSharedRoot;
+    private DateTime _lastHistoryConnectionRepairPromptUtc = DateTime.MinValue;
     private string? _pendingUpdateVersion;
 
     private bool IsUpdateRestartCommitted => _updateRestartRequested || _isApplyingUpdate;
@@ -460,16 +464,27 @@ public partial class MainWindow : Window
         OpenMappingButton.IsEnabled = canStartActivity && _isAdministrator;
         SidebarMappingButton.IsEnabled = canStartActivity && _isAdministrator;
         GmailSettingsButton.IsEnabled = canStartActivity && _isAdministrator;
-        CooperadoPanel.SetAvailability(CanManageCooperados, !canStartActivity);
-        CooperadoHistoryPanel.SetAvailability(CanManageCooperados, !canStartActivity);
-        QuickCooperadoCatalogPanel.SetAvailability(CanManageCooperados, !canStartActivity);
+        CooperadoPanel.SetAvailability(
+            CanManageCooperados,
+            !canStartActivity || !_sharedDatabaseReady);
+        CooperadoHistoryPanel.SetAvailability(
+            CanManageCooperados,
+            !canStartActivity || !_sharedDatabaseReady);
+        QuickCooperadoCatalogPanel.SetAvailability(
+            CanManageCooperados,
+            !canStartActivity || !_sharedDatabaseReady);
 
         ExecuteButton.IsEnabled = canStartActivity
+            && _sharedDatabaseReady
             && _govSessionAuthenticated
             && requestIsValid
             && ConfirmationCheckBox.IsChecked == true;
-        CancelOpenOrderButton.IsEnabled = canStartActivity && _govSessionAuthenticated;
-        DownloadCurrentExtractButton.IsEnabled = canStartActivity && _govSessionAuthenticated;
+        CancelOpenOrderButton.IsEnabled = canStartActivity &&
+            _sharedDatabaseReady &&
+            _govSessionAuthenticated;
+        DownloadCurrentExtractButton.IsEnabled = canStartActivity &&
+            _sharedDatabaseReady &&
+            _govSessionAuthenticated;
         GovLoginButton.IsEnabled =
             canStartActivity && !_govLoginInProgress && !_govSessionAuthenticated;
     }
@@ -1020,9 +1035,7 @@ public partial class MainWindow : Window
     {
         Loaded -= MainWindow_Loaded;
         InitializeTrayIcon();
-        await ReconcilePendingEmailAlertAsync();
         await HistoryStorageService.EnsureOneDriveRunningAsync();
-        await RefreshHistoryAsync();
         if (!await TryDetectSharedHistoryAsync())
         {
             Activate();
@@ -1032,18 +1045,47 @@ public partial class MainWindow : Window
             };
             linkWindow.ShowDialog();
             ConfigureHistoryStorageDisplay();
-            if (linkWindow.Linked)
-            {
-                await RefreshHistoryAsync();
-            }
         }
+
+        var sharedRootDetected = _historyStorageService.RefreshSharedConnection();
+        if (sharedRootDetected)
+        {
+            HistoryStorageStatusText.Text =
+                "Pasta encontrada. Aguardando o OneDrive disponibilizar os arquivos e confirmar a gravação...";
+            HistoryStorageStatusText.Foreground = (Brush)FindResource("MutedText");
+        }
+
+        var databaseReady = await EnsureSharedDatabaseReadyAsync(
+            TimeSpan.FromSeconds(90));
+        if (sharedRootDetected && !databaseReady)
+        {
+            MessageBox.Show(
+                this,
+                "A pasta compartilhada foi localizada, mas o OneDrive ainda não terminou de disponibilizar os arquivos.\n\n" +
+                "O programa continuará verificando automaticamente. As ações que dependem do banco compartilhado serão liberadas assim que a leitura e a gravação forem confirmadas; não é necessário reiniciar.",
+                "Sincronização do OneDrive em andamento",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+        }
+
+        if (databaseReady)
+        {
+            await _historyStorageService.SynchronizePendingLocalRecordsAsync();
+        }
+        await RefreshHistoryAsync();
+        await ReconcilePendingEmailAlertAsync(
+            requestSynchronization: _sharedDatabaseReady);
         QuickVehicleCatalogPanel.SetCurrentGovUser(_authenticatedGovUserName);
         await QuickVehicleCatalogPanel.RefreshCatalogAsync();
         HistoryVehicleCatalogPanel.SetCurrentGovUser(_authenticatedGovUserName);
+        UpdateFormState();
         _historyRefreshTimer.Start();
         _scheduledExtractTimer.Start();
         _updateCheckTimer.Start();
-        ScheduledExtractTimer_Tick(null, EventArgs.Empty);
+        if (_sharedDatabaseReady)
+        {
+            ScheduledExtractTimer_Tick(null, EventArgs.Empty);
+        }
         if (_govSessionAuthenticated && _isAdministrator)
         {
             await RefreshStorageRecoveryIncidentsAsync(showAlert: true);
@@ -1073,6 +1115,114 @@ public partial class MainWindow : Window
         }
 
         return false;
+    }
+
+    private async Task<bool> EnsureSharedDatabaseReadyAsync(TimeSpan timeout)
+    {
+        if (!_historyStorageService.RefreshSharedConnection())
+        {
+            // Se a pasta já esteve conectada, seu desaparecimento é tratado
+            // como falha recuperável, não como uma nova instalação local.
+            _sharedDatabaseReady =
+                !_historyStorageService.SharedConnectionExpected;
+            _validatedSharedRoot = null;
+            ConfigureHistoryStorageDisplay();
+            if (!_sharedDatabaseReady)
+            {
+                HistoryStorageStatusText.Text =
+                    "Conexão compartilhada interrompida. O histórico novo será preservado localmente e a recuperação será solicitada automaticamente.";
+                HistoryStorageStatusText.Foreground =
+                    (Brush)FindResource("DangerBrush");
+            }
+            UpdateFormState();
+            return _sharedDatabaseReady;
+        }
+
+        var currentSharedRoot = _historyStorageService.SharedRoot;
+        if (_sharedDatabaseReady &&
+            !string.IsNullOrWhiteSpace(currentSharedRoot) &&
+            string.Equals(
+                currentSharedRoot,
+                _validatedSharedRoot,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        _sharedDatabaseReady = false;
+        UpdateFormState();
+        var ready = await _historyStorageService.WaitForSharedDatabaseReadyAsync(timeout);
+        _sharedDatabaseReady = ready;
+        _validatedSharedRoot = ready
+            ? _historyStorageService.SharedRoot
+            : null;
+        ConfigureHistoryStorageDisplay();
+        if (!ready && _historyStorageService.IsShared)
+        {
+            HistoryStorageStatusText.Text =
+                "OneDrive vinculado, mas a sincronização inicial ainda não confirmou leitura e gravação.";
+            HistoryStorageStatusText.Foreground = (Brush)FindResource("DangerBrush");
+        }
+
+        UpdateFormState();
+        return ready;
+    }
+
+    private async Task TryRepairSharedHistoryConnectionAsync()
+    {
+        if (_sharedDatabaseReady ||
+            !_historyStorageService.SharedConnectionExpected ||
+            _historyConnectionRepairOpen ||
+            _isRunning ||
+            IsUpdateRestartCommitted ||
+            DateTime.UtcNow - _lastHistoryConnectionRepairPromptUtc < TimeSpan.FromMinutes(5))
+        {
+            return;
+        }
+
+        _historyConnectionRepairOpen = true;
+        try
+        {
+            await HistoryStorageService.EnsureOneDriveRunningAsync();
+            if (await EnsureSharedDatabaseReadyAsync(TimeSpan.FromSeconds(8)))
+            {
+                return;
+            }
+
+            // Se a pasta existe, o OneDrive provavelmente ainda está hidratando
+            // os arquivos. O monitor tentará novamente sem pedir outra ação.
+            if (_historyStorageService.RefreshSharedConnection())
+            {
+                return;
+            }
+
+            _lastHistoryConnectionRepairPromptUtc = DateTime.UtcNow;
+            Activate();
+            var linkWindow = new HistoryLinkWindow(_historyStorageService)
+            {
+                Owner = this
+            };
+            linkWindow.ShowDialog();
+            if (!linkWindow.Linked ||
+                !await EnsureSharedDatabaseReadyAsync(TimeSpan.FromSeconds(90)))
+            {
+                return;
+            }
+
+            await _historyStorageService.SynchronizePendingLocalRecordsAsync();
+            await RefreshHistoryAsync();
+            await ReconcilePendingEmailAlertAsync(requestSynchronization: true);
+            await QuickVehicleCatalogPanel.RefreshCatalogAsync();
+            HistoryStorageStatusText.Text =
+                "Conexão compartilhada restaurada. Registros locais sincronizados com o OneDrive.";
+            HistoryStorageStatusText.Foreground =
+                (Brush)FindResource("SuccessBrush");
+            ScheduledExtractTimer_Tick(null, EventArgs.Empty);
+        }
+        finally
+        {
+            _historyConnectionRepairOpen = false;
+        }
     }
 
     private void MainWindow_Closing(object? sender, CancelEventArgs e)
@@ -1228,8 +1378,22 @@ public partial class MainWindow : Window
     private async void HistoryRefreshTimer_Tick(object? sender, EventArgs e)
     {
         await HistoryStorageService.EnsureOneDriveRunningAsync();
+        var wasReady = _sharedDatabaseReady;
+        var databaseReady = await EnsureSharedDatabaseReadyAsync(
+            TimeSpan.FromSeconds(5));
+        if (!wasReady && databaseReady)
+        {
+            await _historyStorageService.SynchronizePendingLocalRecordsAsync();
+        }
         await RefreshHistoryAsync();
-        await ReconcilePendingEmailAlertAsync();
+        await ReconcilePendingEmailAlertAsync(
+            requestSynchronization: databaseReady);
+        if (!databaseReady)
+        {
+            await TryRepairSharedHistoryConnectionAsync();
+            return;
+        }
+
         if (CanManageCooperados && CooperadoPanel.Visibility == Visibility.Visible && !_isRunning)
             await CooperadoPanel.RefreshAsync();
         if (CanManageCooperados && CooperadoHistoryPanel.Visibility == Visibility.Visible && !_isRunning)
@@ -1248,11 +1412,17 @@ public partial class MainWindow : Window
         {
             await RefreshAccessValidationReportAsync(showAlert: true);
         }
+
+        if (!wasReady)
+        {
+            ScheduledExtractTimer_Tick(null, EventArgs.Empty);
+        }
     }
 
     private async void ScheduledExtractTimer_Tick(object? sender, EventArgs e)
     {
-        if (!_govSessionAuthenticated || _isRunning || IsUpdateRestartCommitted ||
+        if (!_sharedDatabaseReady || !_govSessionAuthenticated ||
+            _isRunning || IsUpdateRestartCommitted ||
             !await _scheduledExtractGate.WaitAsync(0))
         {
             return;

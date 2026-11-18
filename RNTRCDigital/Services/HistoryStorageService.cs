@@ -22,6 +22,7 @@ internal sealed class HistoryStorageService
     private readonly SemaphoreSlim _gate = new(1, 1);
     private static readonly SemaphoreSlim OneDriveStartGate = new(1, 1);
     private readonly string _localRoot;
+    private readonly string _connectionStatePath;
     private readonly string _deviceId;
     private readonly StorageRecoveryIncidentService _recoveryIncidentService;
 
@@ -33,10 +34,17 @@ internal sealed class HistoryStorageService
             "RNTRCDigital");
         _localRoot = Path.Combine(appDataRoot, "HistoricoLocal");
         Directory.CreateDirectory(_localRoot);
+        _connectionStatePath = Path.Combine(
+            appDataRoot,
+            "shared-history-connection.txt");
         _deviceId = LoadOrCreateDeviceId(appDataRoot);
         _ = OneDriveNotificationPreferenceService
             .TryDisableSharedItemActivityNotifications(out _);
         SharedRoot = FindSharedRoot();
+        if (SharedRoot is not null)
+        {
+            RememberSharedConnection(SharedRoot);
+        }
         _recoveryIncidentService = new StorageRecoveryIncidentService(
             appDataRoot,
             _deviceId,
@@ -51,10 +59,14 @@ internal sealed class HistoryStorageService
 
     public bool IsShared => SharedRoot is not null;
 
+    public bool SharedConnectionExpected => File.Exists(_connectionStatePath);
+
     public string DeviceId => _deviceId;
 
     public string StorageStatus => IsShared
         ? "OneDrive conectado — histórico compartilhado e cópia local ativa."
+        : SharedConnectionExpected
+            ? "A pasta compartilhada já esteve conectada, mas não está disponível agora. Os registros permanecem preservados localmente até a recuperação."
         : $"Histórico salvo neste computador. Para compartilhar, adicione ao OneDrive a pasta “{SharedFolderName}”.";
 
     public bool RefreshSharedConnection()
@@ -63,7 +75,155 @@ internal sealed class HistoryStorageService
         _ = OneDriveNotificationPreferenceService
             .TryDisableSharedItemActivityNotifications(out _);
         SharedRoot = FindSharedRoot();
+        if (SharedRoot is not null)
+        {
+            RememberSharedConnection(SharedRoot);
+        }
         return IsShared;
+    }
+
+    public async Task<bool> WaitForSharedDatabaseReadyAsync(
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        var deadlineUtc = DateTime.UtcNow + (timeout < TimeSpan.Zero
+            ? TimeSpan.Zero
+            : timeout);
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var oneDriveRunning = await EnsureOneDriveRunningAsync(cancellationToken);
+            RefreshSharedConnection();
+            var sharedRoot = SharedRoot;
+            if (oneDriveRunning &&
+                !string.IsNullOrWhiteSpace(sharedRoot) &&
+                await Task.Run(
+                    () => ProbeSharedDatabase(sharedRoot),
+                    cancellationToken))
+            {
+                RememberSharedConnection(sharedRoot);
+                return true;
+            }
+
+            var remaining = deadlineUtc - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return false;
+            }
+
+            await Task.Delay(
+                remaining < TimeSpan.FromSeconds(1)
+                    ? remaining
+                    : TimeSpan.FromSeconds(1),
+                cancellationToken);
+        }
+    }
+
+    private bool ProbeSharedDatabase(string sharedRoot)
+    {
+        string? probePath = null;
+        try
+        {
+            if (!Directory.Exists(sharedRoot))
+            {
+                return false;
+            }
+
+            // A pasta do atalho pode aparecer antes de o OneDrive receber sua
+            // estrutura. Abrir um arquivo existente força e confirma a hidratação.
+            var existingFile = Directory
+                .EnumerateFiles(sharedRoot, "*", SearchOption.AllDirectories)
+                .FirstOrDefault(path =>
+                    !Path.GetExtension(path).Equals(
+                        ".tmp",
+                        StringComparison.OrdinalIgnoreCase));
+            if (existingFile is null)
+            {
+                return false;
+            }
+
+            using (var stream = new FileStream(
+                       existingFile,
+                       FileMode.Open,
+                       FileAccess.Read,
+                       FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (stream.Length > 0)
+                {
+                    _ = stream.ReadByte();
+                }
+            }
+
+            // Confirma também a gravação usada pelos históricos, catálogos e
+            // arquivos de coordenação entre computadores.
+            var probeDirectory = Path.Combine(sharedRoot, "Controle");
+            Directory.CreateDirectory(probeDirectory);
+            probePath = Path.Combine(
+                probeDirectory,
+                $".conexao-{_deviceId[..8]}.tmp");
+            File.WriteAllText(
+                probePath,
+                DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                new UTF8Encoding(false));
+            using (var stream = new FileStream(
+                       probePath,
+                       FileMode.Open,
+                       FileAccess.Read,
+                       FileShare.ReadWrite | FileShare.Delete))
+            {
+                _ = stream.ReadByte();
+            }
+
+            File.Delete(probePath);
+            probePath = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(probePath))
+            {
+                try
+                {
+                    File.Delete(probePath);
+                }
+                catch
+                {
+                    // O arquivo temporário será ignorado e removido numa tentativa futura.
+                }
+            }
+        }
+    }
+
+    private void RememberSharedConnection(string sharedRoot)
+    {
+        try
+        {
+            var normalizedRoot = Path.GetFullPath(sharedRoot);
+            if (File.Exists(_connectionStatePath) &&
+                string.Equals(
+                    File.ReadAllText(_connectionStatePath).Trim(),
+                    normalizedRoot,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(_connectionStatePath)!);
+            File.WriteAllText(
+                _connectionStatePath,
+                normalizedRoot,
+                new UTF8Encoding(false));
+        }
+        catch
+        {
+            // O reconhecimento atual continua válido mesmo que o marcador local
+            // não possa ser atualizado nesta tentativa.
+        }
     }
 
     public Task<IReadOnlyList<StorageRecoveryIncident>> LoadRecoveryIncidentsAsync(
@@ -364,6 +524,26 @@ internal sealed class HistoryStorageService
                 return string.IsNullOrEmpty(normalizedQuery)
                     ? orderedRecords.Take(MaximumDisplayedRecords).ToArray()
                     : orderedRecords.ToArray();
+            });
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task SynchronizePendingLocalRecordsAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            await Task.Run(() =>
+            {
+                RefreshSharedConnection();
+                if (SharedRoot is not null)
+                {
+                    SynchronizeLocalRecords(month: null);
+                }
             });
         }
         finally

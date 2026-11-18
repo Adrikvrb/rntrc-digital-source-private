@@ -35,6 +35,7 @@ internal sealed class VehicleMovementAnalysisService
                     Plate: group.Key,
                     Renavam: renavam,
                     InclusionCount: orderedEvents.Count(item => item.Kind == VehicleMovementKind.Inclusion),
+                    UnexpectedEntryCount: orderedEvents.Count(item => item.Kind == VehicleMovementKind.UnexpectedEntry),
                     ExclusionCount: orderedEvents.Count(item => item.Kind == VehicleMovementKind.Exclusion),
                     UnexpectedExitCount: orderedEvents.Count(item => item.Kind == VehicleMovementKind.UnexpectedExit),
                     LastMovementAt: orderedEvents[0].OccurredAt,
@@ -64,6 +65,7 @@ internal sealed class VehicleMovementAnalysisService
             {
                 "DATA_HORA", "PLACA", "RENAVAM", "MOVIMENTACAO", "ORIGEM",
                 "INCLUSOES_RETORNOS_NO_PERIODO", "EXCLUSOES_SOLICITADAS_NO_PERIODO",
+                "ENTRADAS_NAO_PREVISTAS_NO_PERIODO", "TOTAL_ENTRADAS_NO_PERIODO",
                 "SAIDAS_NAO_PREVISTAS_NO_PERIODO", "TOTAL_SAIDAS_NO_PERIODO",
                 "TOTAL_MOVIMENTACOES_NO_PERIODO", "USUARIO_GOV_BR", "COMPUTADOR", "MENSAGEM"
             })
@@ -81,6 +83,8 @@ internal sealed class VehicleMovementAnalysisService
                 movement.OriginLabel,
                 summary.InclusionCount.ToString(CultureInfo.InvariantCulture),
                 summary.ExclusionCount.ToString(CultureInfo.InvariantCulture),
+                summary.UnexpectedEntryCount.ToString(CultureInfo.InvariantCulture),
+                summary.EntryCount.ToString(CultureInfo.InvariantCulture),
                 summary.UnexpectedExitCount.ToString(CultureInfo.InvariantCulture),
                 summary.ExitCount.ToString(CultureInfo.InvariantCulture),
                 summary.TotalMovements.ToString(CultureInfo.InvariantCulture),
@@ -115,6 +119,8 @@ internal sealed class VehicleMovementAnalysisService
         var operation = NormalizeText(record.OperationLabel);
         VehicleMovementKind? kind = operation switch
         {
+            var value when value.Contains("ENTRADA NAO PREVISTA", StringComparison.Ordinal) =>
+                VehicleMovementKind.UnexpectedEntry,
             var value when value.Contains("SAIDA NAO PREVISTA", StringComparison.Ordinal) =>
                 VehicleMovementKind.UnexpectedExit,
             var value when value.Contains("EXCLUSAO", StringComparison.Ordinal) =>
@@ -175,6 +181,7 @@ internal sealed class VehicleMovementAnalysisService
 internal enum VehicleMovementKind
 {
     Inclusion,
+    UnexpectedEntry,
     Exclusion,
     UnexpectedExit
 }
@@ -194,6 +201,7 @@ internal sealed record VehicleMovementEvent(
     public string KindLabel => Kind switch
     {
         VehicleMovementKind.Inclusion => "INCLUSÃO / RETORNO",
+        VehicleMovementKind.UnexpectedEntry => "ENTRADA NÃO PREVISTA",
         VehicleMovementKind.Exclusion => "EXCLUSÃO SOLICITADA",
         _ => "SAÍDA NÃO PREVISTA"
     };
@@ -201,6 +209,7 @@ internal sealed record VehicleMovementEvent(
     public string OriginLabel => Kind switch
     {
         VehicleMovementKind.Inclusion => "Pedido de inclusão concluído",
+        VehicleMovementKind.UnexpectedEntry => "Detectada pela comparação dos extratos",
         VehicleMovementKind.Exclusion => "Pedido de exclusão concluído",
         _ => "Detectada pela comparação dos extratos"
     };
@@ -215,13 +224,15 @@ internal sealed record VehicleMovementSummary(
     string Plate,
     string Renavam,
     int InclusionCount,
+    int UnexpectedEntryCount,
     int ExclusionCount,
     int UnexpectedExitCount,
     DateTime LastMovementAt,
     IReadOnlyList<VehicleMovementEvent> Events)
 {
+    public int EntryCount => InclusionCount + UnexpectedEntryCount;
     public int ExitCount => ExclusionCount + UnexpectedExitCount;
-    public int TotalMovements => InclusionCount + ExitCount;
+    public int TotalMovements => EntryCount + ExitCount;
     public string RankLabel => $"#{Rank}";
     public string RenavamLabel => string.IsNullOrWhiteSpace(Renavam) ? "RENAVAM não registrado" : $"RENAVAM {Renavam}";
     public string LastMovementLabel => $"Última movimentação em {LastMovementAt:dd/MM/yyyy HH:mm}";

@@ -3,7 +3,9 @@
     [ValidatePattern('^\d+\.\d+\.\d+$')]
     [string]$Versao,
 
-    [switch]$SomenteGerar
+    [switch]$SomenteGerar,
+
+    [switch]$SomenteAtualizacao
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +18,9 @@ $arquivoOrigem = Join-Path $pastaPublicacao 'update-source.txt'
 $projetoInstalador = Join-Path $raizProjeto 'CoopertralInstaller\CoopertralInstaller.csproj'
 $iconeAplicativo = Join-Path $raizProjeto 'RNTRCDigital\Assets\CoopertralAppIcon.ico'
 $pastaInstalador = Join-Path $raizProjeto "artifacts\installer-$Versao"
+$pastaDependencias = Join-Path $raizProjeto 'artifacts\dependencies'
+$setupOneDrive = Join-Path $pastaDependencias 'OneDriveSetup.exe'
+$downloadOneDrive = 'https://go.microsoft.com/fwlink/?linkid=2324845'
 $repositorioGitHub = 'https://github.com/Adrikvrb/coopertral-rntrc-releases'
 $repositorioGitHubNome = 'Adrikvrb/coopertral-rntrc-releases'
 $origemAtualizacoes = "$repositorioGitHub/releases/latest/download"
@@ -36,12 +41,14 @@ if (Test-Path -LiteralPath $arquivoCatalogo) {
     }
 }
 
-$pacotesLocaisProntos = (
+$pacotesVelopackLocaisProntos = (
     $versaoMaisRecenteNoCatalogo -eq $Versao -and
     (Test-Path -LiteralPath $pacoteCompleto) -and
-    (Test-Path -LiteralPath $setupVelopack) -and
-    (Test-Path -LiteralPath $instaladorFinal)
+    (Test-Path -LiteralPath $setupVelopack)
 )
+$instaladorLocalPronto = Test-Path -LiteralPath $instaladorFinal
+$pacotesLocaisProntos = $pacotesVelopackLocaisProntos -and (
+    $SomenteAtualizacao -or $instaladorLocalPronto)
 
 if ($pacotesLocaisProntos) {
     Write-Host "Os pacotes locais da versão $Versao já estão prontos. Retomando somente o envio ao GitHub." -ForegroundColor Yellow
@@ -73,6 +80,7 @@ else {
         --packAuthors Coopertral `
         --packTitle 'Coopertral RNTRC Digital' `
         --icon $iconeAplicativo `
+        --shortcuts StartMenuRoot `
         --runtime win-x64 `
         --outputDir $pastaReleases
     if ($LASTEXITCODE -ne 0) { throw 'Falha ao gerar o instalador e os pacotes de atualização.' }
@@ -81,28 +89,80 @@ else {
         throw 'O Velopack não gerou o instalador *-Setup.exe esperado.'
     }
 
-    dotnet publish $projetoInstalador `
-        -c Release `
-        -r win-x64 `
-        --self-contained true `
-        -p:PublishSingleFile=true `
-        -p:PublishTrimmed=true `
-        -p:Version=$Versao `
-        "-p:EmbeddedAppSetup=$setupVelopack" `
-        -o $pastaInstalador
-    if ($LASTEXITCODE -ne 0) { throw 'Falha ao gerar o instalador inicial com verificação do OneDrive.' }
+    if (-not $SomenteAtualizacao) {
+        New-Item -ItemType Directory -Path $pastaDependencias -Force | Out-Null
+        $setupOneDriveTemporario = "$setupOneDrive.download"
+        try {
+            Write-Host 'Baixando a versão oficial atual do Microsoft OneDrive...' -ForegroundColor Cyan
+            Invoke-WebRequest `
+                -Uri $downloadOneDrive `
+                -OutFile $setupOneDriveTemporario `
+                -UseBasicParsing
+            $assinaturaOneDrive = Get-AuthenticodeSignature -LiteralPath $setupOneDriveTemporario
+            if (
+                $assinaturaOneDrive.Status -ne 'Valid' -or
+                $assinaturaOneDrive.SignerCertificate.Subject -notmatch 'Microsoft'
+            ) {
+                throw "A assinatura digital do OneDrive não foi validada: $($assinaturaOneDrive.Status)."
+            }
 
-    Copy-Item -LiteralPath (Join-Path $pastaInstalador 'Instalar-Coopertral-RNTRC.exe') -Destination $instaladorFinal -Force
+            Move-Item `
+                -LiteralPath $setupOneDriveTemporario `
+                -Destination $setupOneDrive `
+                -Force
+        }
+        catch {
+            if (Test-Path -LiteralPath $setupOneDrive) {
+                $assinaturaEmCache = Get-AuthenticodeSignature -LiteralPath $setupOneDrive
+                if (
+                    $assinaturaEmCache.Status -eq 'Valid' -and
+                    $assinaturaEmCache.SignerCertificate.Subject -match 'Microsoft'
+                ) {
+                    Write-Warning 'Não foi possível atualizar o instalador do OneDrive. A cópia oficial assinada já existente será reutilizada.'
+                }
+                else {
+                    throw
+                }
+            }
+            else {
+                throw
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $setupOneDriveTemporario) {
+                Remove-Item -LiteralPath $setupOneDriveTemporario -Force
+            }
+        }
+
+        dotnet publish $projetoInstalador `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:PublishTrimmed=false `
+            -p:Version=$Versao `
+            "-p:EmbeddedAppSetup=$setupVelopack" `
+            "-p:EmbeddedOneDriveSetup=$setupOneDrive" `
+            -o $pastaInstalador
+        if ($LASTEXITCODE -ne 0) { throw 'Falha ao gerar o instalador inicial com verificação do OneDrive.' }
+
+        Copy-Item -LiteralPath (Join-Path $pastaInstalador 'Instalar-Coopertral-RNTRC.exe') -Destination $instaladorFinal -Force
+    }
 }
 
-$hashInstalador = (Get-FileHash -LiteralPath $instaladorFinal -Algorithm SHA256).Hash.ToLowerInvariant()
-Set-Content -LiteralPath $checksumInstalador -Value "$hashInstalador  Instalar-Coopertral-RNTRC.exe" -Encoding ASCII
+$hashInstalador = $null
+if (-not $SomenteAtualizacao) {
+    $hashInstalador = (Get-FileHash -LiteralPath $instaladorFinal -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath $checksumInstalador -Value "$hashInstalador  Instalar-Coopertral-RNTRC.exe" -Encoding ASCII
+}
 
 if ($SomenteGerar) {
     Write-Host ''
-    Write-Host "Versão $Versao e novo instalador gerados localmente com sucesso." -ForegroundColor Green
-    Write-Host "Instalador: $instaladorFinal"
-    Write-Host "SHA-256: $hashInstalador"
+    Write-Host "Versão $Versao gerada localmente com sucesso." -ForegroundColor Green
+    if (-not $SomenteAtualizacao) {
+        Write-Host "Instalador: $instaladorFinal"
+        Write-Host "SHA-256: $hashInstalador"
+    }
     Write-Host 'Nada foi enviado ao GitHub.' -ForegroundColor Yellow
     return
 }
@@ -170,6 +230,34 @@ function Test-ReleaseHasAssets {
     return $true
 }
 
+function Remove-IncompleteRelease {
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        # Rascunhos interrompidos pelo Velopack normalmente ainda não possuem
+        # uma referência Git. Usar --cleanup-tag nesse estado apaga a release,
+        # mas devolve HTTP 422 ao tentar remover uma tag inexistente.
+        & $ghExecutable release delete "v$Versao" --repo $repositorioGitHubNome --yes 2>$null
+        $deleteExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+
+    if ($deleteExitCode -eq 0) {
+        return
+    }
+
+    # Uma falha depois da exclusão não deve invalidar o envio. Só interrompe
+    # se o GitHub confirmar que o rascunho ainda permanece disponível.
+    if ($null -eq (Get-ReleaseMetadata)) {
+        Write-Warning "O GitHub devolveu erro durante a limpeza, mas confirmou que o rascunho v$Versao já não existe."
+        return
+    }
+
+    throw "Não foi possível remover o rascunho incompleto v$Versao do GitHub."
+}
+
 $arquivosVelopackObrigatorios = @(
     'releases.win.json',
     "Coopertral.RNTRCDigital-$Versao-full.nupkg",
@@ -187,10 +275,7 @@ if ($uploadConcluido) {
 }
 elseif ($null -ne $releaseExistente -and $releaseExistente.isDraft) {
     Write-Warning "Foi encontrado um rascunho incompleto da versão v$Versao. Ele será removido antes da nova tentativa."
-    & $ghExecutable release delete "v$Versao" --repo $repositorioGitHubNome --cleanup-tag --yes
-    if ($LASTEXITCODE -ne 0) {
-        throw "Não foi possível remover o rascunho incompleto v$Versao do GitHub."
-    }
+    Remove-IncompleteRelease
 }
 elseif ($null -ne $releaseExistente) {
     Remove-Variable githubToken -ErrorAction SilentlyContinue
@@ -227,11 +312,7 @@ for ($tentativa = 1; $tentativa -le $totalTentativasUpload -and -not $uploadConc
 
     if ($null -ne $releaseInterrompida -and $releaseInterrompida.isDraft) {
         Write-Warning "A tentativa deixou um rascunho incompleto. Limpando o rascunho para evitar conflito com releases.win.json."
-        & $ghExecutable release delete "v$Versao" --repo $repositorioGitHubNome --cleanup-tag --yes
-        if ($LASTEXITCODE -ne 0) {
-            Remove-Variable githubToken -ErrorAction SilentlyContinue
-            throw "O envio falhou e o rascunho incompleto v$Versao não pôde ser removido."
-        }
+        Remove-IncompleteRelease
     }
 
     if ($tentativa -lt $totalTentativasUpload) {
@@ -246,26 +327,29 @@ if (-not $uploadConcluido) {
     throw "Falha ao publicar os pacotes após $totalTentativasUpload tentativas. Os arquivos locais foram preservados e o mesmo comando poderá retomar o envio."
 }
 
-$releasePublicada = Get-ReleaseMetadata
-$instaladorEnviado = Test-ReleaseHasAssets $releasePublicada $arquivosInstaladorObrigatorios
-if ($instaladorEnviado) {
-    Write-Host "O instalador final e seu checksum já estão publicados. Nenhum arquivo será reenviado." -ForegroundColor Green
-}
-for ($tentativa = 1; $tentativa -le $totalTentativasUpload; $tentativa++) {
+$instaladorEnviado = $SomenteAtualizacao
+if (-not $SomenteAtualizacao) {
+    $releasePublicada = Get-ReleaseMetadata
+    $instaladorEnviado = Test-ReleaseHasAssets $releasePublicada $arquivosInstaladorObrigatorios
     if ($instaladorEnviado) {
-        break
+        Write-Host "O instalador final e seu checksum já estão publicados. Nenhum arquivo será reenviado." -ForegroundColor Green
     }
+    for ($tentativa = 1; $tentativa -le $totalTentativasUpload; $tentativa++) {
+        if ($instaladorEnviado) {
+            break
+        }
 
-    & $ghExecutable release upload "v$Versao" $instaladorFinal $checksumInstalador --repo $repositorioGitHubNome --clobber
-    if ($LASTEXITCODE -eq 0) {
-        $instaladorEnviado = $true
-        break
-    }
+        & $ghExecutable release upload "v$Versao" $instaladorFinal $checksumInstalador --repo $repositorioGitHubNome --clobber
+        if ($LASTEXITCODE -eq 0) {
+            $instaladorEnviado = $true
+            break
+        }
 
-    if ($tentativa -lt $totalTentativasUpload) {
-        $espera = 10 * $tentativa
-        Write-Warning "O envio do instalador foi interrompido. Nova tentativa automática em $espera segundos."
-        Start-Sleep -Seconds $espera
+        if ($tentativa -lt $totalTentativasUpload) {
+            $espera = 10 * $tentativa
+            Write-Warning "O envio do instalador foi interrompido. Nova tentativa automática em $espera segundos."
+            Start-Sleep -Seconds $espera
+        }
     }
 }
 
@@ -278,5 +362,7 @@ Remove-Variable githubToken -ErrorAction SilentlyContinue
 Write-Host ''
 Write-Host "Versão $Versao criada com sucesso." -ForegroundColor Green
 Write-Host "Release publicado em $repositorioGitHub/releases/tag/v$Versao"
-Write-Host 'Para uma primeira instalação, baixe e distribua Instalar-Coopertral-RNTRC.exe.'
+if (-not $SomenteAtualizacao) {
+    Write-Host 'Para uma primeira instalação, baixe e distribua Instalar-Coopertral-RNTRC.exe.'
+}
 Write-Host 'As instalações existentes encontrarão esta versão automaticamente na próxima abertura.'

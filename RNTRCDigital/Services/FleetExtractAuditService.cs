@@ -89,7 +89,9 @@ internal sealed class FleetExtractAuditService
                         ExpectedRemovals: [],
                         ComparisonCoverageWarning: BuildComparisonCoverageWarning(
                             availabilityGap, previousSnapshot: null, current.CapturedAt),
-                        DetectedAdditions: []);
+                        DetectedAdditions: [],
+                        UnexpectedAdditions: [],
+                        ExpectedAdditions: []);
                 }
                 else
                 {
@@ -103,6 +105,12 @@ internal sealed class FleetExtractAuditService
                         .Where(result =>
                             result.Succeeded &&
                             result.Vehicle.OperationType == OperationType.Exclude)
+                        .Select(result => GetVehicleKey(result.Vehicle.Plate, result.Vehicle.Renavam))
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var successfulInclusionKeys = vehicleResults
+                        .Where(result =>
+                            result.Succeeded &&
+                            result.Vehicle.OperationType == OperationType.Include)
                         .Select(result => GetVehicleKey(result.Vehicle.Plate, result.Vehicle.Renavam))
                         .ToHashSet(StringComparer.OrdinalIgnoreCase);
                     var removed = previous.Vehicles
@@ -130,6 +138,16 @@ internal sealed class FleetExtractAuditService
                         .Where(vehicle => !previousKeys.Contains(GetVehicleKey(vehicle)))
                         .OrderBy(vehicle => vehicle.Plate, StringComparer.OrdinalIgnoreCase)
                         .ToArray();
+                    var expectedAdditions = additions
+                        .Where(vehicle => successfulInclusionKeys.Contains(GetVehicleKey(vehicle)))
+                        .ToArray();
+                    var unexpectedAdditions = additions
+                        .Where(vehicle => !successfulInclusionKeys.Contains(GetVehicleKey(vehicle)))
+                        // A mesma proteção aplicada às saídas impede que uma fotografia
+                        // local atrasada anuncie novamente uma entrada já conhecida por outra máquina.
+                        .Where(vehicle => comparisonBaselines.All(keys =>
+                            !keys.Contains(GetVehicleKey(vehicle))))
+                        .ToArray();
 
                     audit = new RntrcFleetAuditResult(
                         Parsed: true,
@@ -141,7 +159,9 @@ internal sealed class FleetExtractAuditService
                         ComparisonCoverageWarning: BuildComparisonCoverageWarning(
                             availabilityGap, previous, current.CapturedAt),
                         DetectedAdditions: additions,
-                        DetectedRemovalCount: removed.Length);
+                        DetectedRemovalCount: removed.Length,
+                        UnexpectedAdditions: unexpectedAdditions,
+                        ExpectedAdditions: expectedAdditions);
                 }
 
                 // Todo PDF válido atualiza imediatamente a fotografia local e a fonte
@@ -169,7 +189,9 @@ internal sealed class FleetExtractAuditService
                     UnexpectedRemovals: [],
                     ExpectedRemovals: [],
                     ErrorMessage: ex.Message,
-                    DetectedAdditions: []),
+                    DetectedAdditions: [],
+                    UnexpectedAdditions: [],
+                    ExpectedAdditions: []),
                 null,
                 false,
                 string.Empty);
