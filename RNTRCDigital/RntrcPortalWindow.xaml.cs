@@ -73,6 +73,13 @@ public partial class RntrcPortalWindow : Window
     private bool _browserReady;
     private bool _browserEventsAttached;
     private bool _clearingPortalCookies;
+    private bool _termsAcceptanceInterventionActive;
+    private bool _termsAcceptanceMonitorRunning;
+    private TaskCompletionSource<bool>? _termsAcceptanceCompletion;
+    private string? _titleBeforeTermsAcceptance;
+    private string? _headerTitleBeforeTermsAcceptance;
+    private string? _sidebarTitleBeforeTermsAcceptance;
+    private string? _privacyTextBeforeTermsAcceptance;
     private bool _portalAvailabilityRecoveryRunning;
     private int _portalAvailabilityRetryCount;
     private bool _automaticBatchStarted;
@@ -309,6 +316,7 @@ public partial class RntrcPortalWindow : Window
     {
         Closed -= Window_Closed;
         Loaded -= Window_Loaded;
+        _termsAcceptanceCompletion?.TrySetResult(false);
         ReleaseBrowserResources();
     }
 
@@ -422,6 +430,11 @@ public partial class RntrcPortalWindow : Window
     {
         AddressText.Text = PortalWebView.Source?.ToString() ?? string.Empty;
         if (_keepAliveAfterLogin && _authenticationCompletedRaised)
+        {
+            return;
+        }
+
+        if (e.IsSuccess && await UpdateTermsAcceptanceInterventionAsync())
         {
             return;
         }
@@ -629,6 +642,18 @@ public partial class RntrcPortalWindow : Window
 
     private async void CoreWebView2_DOMContentLoaded(object? sender, CoreWebView2DOMContentLoadedEventArgs e)
     {
+        try
+        {
+            if (await UpdateTermsAcceptanceInterventionAsync())
+            {
+                return;
+            }
+        }
+        catch
+        {
+            // NavigationCompleted repete a verificação quando o DOM ainda está mudando.
+        }
+
         if (!_keepAliveAfterLogin || _authenticationCompletedRaised)
         {
             return;
@@ -1146,7 +1171,7 @@ public partial class RntrcPortalWindow : Window
                         '.blockUI.blockOverlay', '.blockOverlay', '.k-loading-mask', '.preloader',
                         '.spinner-border', '.spinner-grow', '[aria-busy="true"]', '.modal-backdrop'
                       ];
-                      const busy = document.readyState !== 'complete' ||
+                      const busy = document.readyState === 'loading' ||
                         (window.jQuery && window.jQuery.active > 0) ||
                         busySelectors.some(selector =>
                           [...document.querySelectorAll(selector)].some(visible));
@@ -1331,6 +1356,229 @@ public partial class RntrcPortalWindow : Window
         }
     }
 
+    private async Task<bool> UpdateTermsAcceptanceInterventionAsync()
+    {
+        if (PortalWebView.CoreWebView2 is null || !IsOnRntrcPortal())
+        {
+            return _termsAcceptanceInterventionActive;
+        }
+
+        if (await IsTermsAcceptancePageAsync())
+        {
+            EnterTermsAcceptanceIntervention();
+            return true;
+        }
+
+        if (_termsAcceptanceInterventionActive)
+        {
+            ExitTermsAcceptanceIntervention();
+        }
+
+        return false;
+    }
+
+    private async Task<bool> IsTermsAcceptancePageAsync()
+    {
+        var source = PortalWebView.Source;
+        if (source?.Host.Contains("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase) != true ||
+            PortalWebView.CoreWebView2 is null)
+        {
+            return false;
+        }
+
+        var normalizedPath = NormalizePortalText(Uri.UnescapeDataString(source.AbsolutePath));
+        if (normalizedPath.Contains("ASSINATURATERMO", StringComparison.Ordinal) ||
+            normalizedPath.Contains("/TERMO/", StringComparison.Ordinal) ||
+            normalizedPath.EndsWith("/TERMO", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        try
+        {
+            var result = await PortalWebView.CoreWebView2.ExecuteScriptAsync("""
+                (() => {
+                  const normalize = value => String(value || '').normalize('NFD')
+                    .replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/\s+/g, ' ').trim();
+                  const body = normalize(document.body?.innerText || '');
+                  const path = normalize(location.pathname).replace(/\s+/g, '');
+                  const signaturePage = path.includes('ASSINATURATERMO') ||
+                    path.includes('/TERMO/') || body.includes('ASSINATURA TERMO');
+                  const acceptanceContent = body.includes('DECLARO QUE LI') ||
+                    body.includes('TERMO DE USO E POLITICA DE PRIVACIDADE') ||
+                    [...document.querySelectorAll('input[type="checkbox"]')].some(item => !item.disabled);
+                  return signaturePage && acceptanceContent ? 'terms_required' : 'normal';
+                })()
+                """);
+            return JsonSerializer.Deserialize<string>(result) == "terms_required";
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void EnterTermsAcceptanceIntervention()
+    {
+        if (!_termsAcceptanceInterventionActive)
+        {
+            _termsAcceptanceInterventionActive = true;
+            _termsAcceptanceCompletion = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            _titleBeforeTermsAcceptance = Title;
+            _headerTitleBeforeTermsAcceptance = HeaderTitleText.Text;
+            _sidebarTitleBeforeTermsAcceptance = SidebarTitleText.Text;
+            _privacyTextBeforeTermsAcceptance = PrivacyText.Text;
+        }
+
+        Title = "Coopertral | Aceite obrigatório da ANTT";
+        HeaderTitleText.Text = "Aceite obrigatório no portal da ANTT";
+        SidebarTitleText.Text = "Ação necessária";
+        PrivacyText.Text =
+            "Leia o termo exibido no portal, marque as declarações obrigatórias e confirme o aceite. " +
+            "O processamento continuará automaticamente depois que a ANTT abrir a tela normal.";
+        ReportStatus(
+            "A ANTT exige a leitura e o aceite do termo. A automação está pausada; marque as declarações no portal e confirme para continuar.",
+            OperationStatus.Information);
+
+        BringTermsAcceptanceWindowToFront();
+        if (!_termsAcceptanceMonitorRunning)
+        {
+            _ = MonitorTermsAcceptanceAsync();
+        }
+    }
+
+    private void BringTermsAcceptanceWindowToFront()
+    {
+        var workArea = SystemParameters.WorkArea;
+        var availableWidth = Math.Max(760, workArea.Width - 32);
+        var availableHeight = Math.Max(560, workArea.Height - 32);
+        MinWidth = Math.Min(MinWidth, availableWidth);
+        MinHeight = Math.Min(MinHeight, availableHeight);
+        Width = Math.Min(Math.Max(ActualWidth, 1120), availableWidth);
+        Height = Math.Min(Math.Max(ActualHeight, 720), availableHeight);
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Left = workArea.Left + Math.Max(0, (workArea.Width - Width) / 2);
+        Top = workArea.Top + Math.Max(0, (workArea.Height - Height) / 2);
+        WindowState = WindowState.Normal;
+        ShowInTaskbar = true;
+        ShowActivated = true;
+        if (!IsVisible)
+        {
+            Show();
+        }
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+    }
+
+    private async Task MonitorTermsAcceptanceAsync()
+    {
+        if (_termsAcceptanceMonitorRunning)
+        {
+            return;
+        }
+
+        _termsAcceptanceMonitorRunning = true;
+        try
+        {
+            while (_termsAcceptanceInterventionActive && IsLoaded)
+            {
+                await Task.Delay(650);
+                if (!_termsAcceptanceInterventionActive || await IsTermsAcceptancePageAsync())
+                {
+                    continue;
+                }
+
+                ExitTermsAcceptanceIntervention();
+                await ResumeWorkflowAfterTermsAcceptanceAsync();
+                return;
+            }
+        }
+        catch
+        {
+            // Uma navegação simultânea pode invalidar o DOM; a próxima iteração ou
+            // NavigationCompleted concluirá a retomada.
+        }
+        finally
+        {
+            _termsAcceptanceMonitorRunning = false;
+        }
+    }
+
+    private void ExitTermsAcceptanceIntervention()
+    {
+        if (!_termsAcceptanceInterventionActive)
+        {
+            return;
+        }
+
+        _termsAcceptanceInterventionActive = false;
+        if (_titleBeforeTermsAcceptance is not null) Title = _titleBeforeTermsAcceptance;
+        if (_headerTitleBeforeTermsAcceptance is not null) HeaderTitleText.Text = _headerTitleBeforeTermsAcceptance;
+        if (_sidebarTitleBeforeTermsAcceptance is not null) SidebarTitleText.Text = _sidebarTitleBeforeTermsAcceptance;
+        if (_privacyTextBeforeTermsAcceptance is not null) PrivacyText.Text = _privacyTextBeforeTermsAcceptance;
+
+        if (_hideAutomationWindow)
+        {
+            ShowInTaskbar = false;
+            ShowActivated = false;
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = -32000;
+            Top = -32000;
+        }
+
+        var completion = _termsAcceptanceCompletion;
+        _termsAcceptanceCompletion = null;
+        completion?.TrySetResult(true);
+        ReportStatus("Aceite confirmado pela ANTT. Retomando o processamento automaticamente.");
+    }
+
+    private async Task WaitForTermsAcceptanceAsync()
+    {
+        while (_termsAcceptanceInterventionActive && IsLoaded)
+        {
+            var completion = _termsAcceptanceCompletion;
+            if (completion is null)
+            {
+                return;
+            }
+
+            await completion.Task;
+        }
+    }
+
+    private async Task ResumeWorkflowAfterTermsAcceptanceAsync()
+    {
+        if (!IsLoaded || _automationPaused || !IsOnRntrcPortal())
+        {
+            return;
+        }
+
+        await Task.Delay(250);
+        if (_cancelOpenOrderMode)
+        {
+            await TryCancelOpenOrderAsync();
+        }
+        else if (_extractOnlyMode)
+        {
+            await TryRunExtractOnlyFlowAsync();
+        }
+        else if (_cooperadoCatalogMode)
+        {
+            await TryRunCooperadoCatalogAsync();
+        }
+        else if (_cooperadoRequests.Count > 0)
+        {
+            await TryRunCooperadoWorkflowAsync();
+        }
+        else if (_vehicles.Count > 0)
+        {
+            await TryRunAutomaticFlowAsync();
+        }
+    }
+
     private static bool IsGovAuthenticationHost(string host) =>
         host.Equals("acesso.gov.br", StringComparison.OrdinalIgnoreCase) ||
         host.EndsWith(".acesso.gov.br", StringComparison.OrdinalIgnoreCase);
@@ -1452,7 +1700,7 @@ public partial class RntrcPortalWindow : Window
                             '.blockUI.blockOverlay', '.blockOverlay', '.k-loading-mask', '.preloader',
                             '.spinner-border', '.spinner-grow', '[aria-busy="true"]'
                           ];
-                          const pageBusy = document.readyState !== 'complete' ||
+                          const pageBusy = document.readyState === 'loading' ||
                             (window.jQuery && window.jQuery.active > 0) ||
                             busySelectors.some(selector =>
                               [...document.querySelectorAll(selector)].some(visible));
@@ -1876,7 +2124,7 @@ public partial class RntrcPortalWindow : Window
             var state = await ExecuteStringScriptAsync("""
                 (() => {
                       const visible = element => { if (!element || !element.isConnected) return false; const style = getComputedStyle(element); const rect = element.getBoundingClientRect(); return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0; };
-                  if (document.readyState !== 'complete') return 'busy';
+                  if (document.readyState === 'loading') return 'busy';
                   if (window.jQuery && window.jQuery.active > 0) return 'busy';
                   const busySelectors = [
                     '#loading', '#loader', '#divLoading', '.loading-overlay', '.loading-container',
@@ -1945,12 +2193,26 @@ public partial class RntrcPortalWindow : Window
                 (() => {
                   if (!location.pathname.toUpperCase().startsWith('/TRANSPORTADOR/PEDIDO/'))
                     return 'wrong_page';
-                  if (document.readyState !== 'complete' ||
+                  if (document.readyState === 'loading' ||
                       (window.jQuery && window.jQuery.active > 0))
                     return 'waiting';
-                  const select = document.querySelector(
-                    'select#PageSelect[name="PageCount"]');
-                  const table = document.querySelector('#veiculoPedidoLista');
+                  const normalize = value => String(value || '').normalize('NFD')
+                    .replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+                  const table = document.querySelector('#veiculoPedidoLista') ||
+                    [...document.querySelectorAll('table')].find(candidate => {
+                      const headers = [...candidate.querySelectorAll('thead th, tr:first-child th')]
+                        .map(cell => normalize(cell.textContent));
+                      return headers.some(header => header.includes('PLACA')) &&
+                        headers.some(header => header.includes('RENAVAM'));
+                    });
+                  const select = document.querySelector('select#PageSelect[name="PageCount"]') ||
+                    [...document.querySelectorAll('select')].find(candidate => {
+                      const hasHundred = [...candidate.options].some(option =>
+                        String(option.value || '').trim() === '100' ||
+                        String(option.textContent || '').trim() === '100');
+                      const context = normalize(candidate.closest('.row, .form-group, div')?.innerText);
+                      return hasHundred && (context.includes('REGISTRO') || table);
+                    });
 
                   if (!select || !table)
                     return 'missing_grid';
@@ -2073,6 +2335,13 @@ public partial class RntrcPortalWindow : Window
                       const normalizeText = value => (value || '').replace(/\s+/g, ' ').trim();
                       const normalize = value => normalizeText(value).normalize('NFD')
                         .replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+                      const controlText = element => normalize([
+                        element?.innerText,
+                        element?.textContent,
+                        element?.value,
+                        element?.title,
+                        element?.getAttribute('aria-label')
+                      ].filter(Boolean).join(' '));
                       const expectedPlate = normalize({{plate}});
                       const expectedRenavam = normalize({{renavam}});
                       const notices = [...document.querySelectorAll(
@@ -2102,7 +2371,7 @@ public partial class RntrcPortalWindow : Window
                         '.blockUI.blockOverlay', '.blockOverlay', '.k-loading-mask', '.preloader',
                         '.spinner-border', '.spinner-grow', '[aria-busy="true"]'
                       ];
-                      const pageBusy = document.readyState !== 'complete' ||
+                      const pageBusy = document.readyState === 'loading' ||
                         (window.jQuery && window.jQuery.active > 0) ||
                         busySelectors.some(selector =>
                           [...document.querySelectorAll(selector)].some(visible));
@@ -2124,10 +2393,15 @@ public partial class RntrcPortalWindow : Window
                       const placa = visibleInputs.find(input => fieldIdentity(input).includes('PLACA'));
                       if (!modal || !placa) {
                         if (vehicleDialog) return 'form_loading';
-                        const add = [...document.querySelectorAll('button')]
-                          .find(element => visible(element) && normalize(element.innerText) === 'ADICIONARVEICULO');
-                        if (!add || add.disabled) return 'waiting_page';
+                        const add = [...document.querySelectorAll(
+                          'button, a, input[type="button"], input[type="submit"], [role="button"]')]
+                          .find(element => visible(element) &&
+                            controlText(element).includes('ADICIONARVEICULO'));
+                        if (!add || add.disabled || add.getAttribute('aria-disabled') === 'true') {
+                          return 'waiting_page';
+                        }
                         if (!{{(allowOpenClick ? "true" : "false")}}) return 'open_button_visible';
+                        add.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
                         add.click();
                         return 'open_clicked';
                       }
@@ -2283,7 +2557,7 @@ public partial class RntrcPortalWindow : Window
                   const normalizeSearch = value => normalizeText(value).normalize('NFD')
                     .replace(/[\u0300-\u036f]/g, '').toUpperCase();
 
-                  if (document.readyState !== 'complete' ||
+                  if (document.readyState === 'loading' ||
                       (window.jQuery && window.jQuery.active > 0)) return 'loading';
                   const busySelectors = [
                     '#loading', '#loader', '#divLoading', '.loading-overlay', '.loading-container',
@@ -2832,7 +3106,14 @@ public partial class RntrcPortalWindow : Window
                   const expectedPlate = normalize({{plate}});
                   const expectedRenavam = normalize({{renavam}});
                   const visible = element => { if (!element || !element.isConnected) return false; const style = getComputedStyle(element); const rect = element.getBoundingClientRect(); return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0; };
-                  const table = document.querySelector('#veiculoPedidoLista');
+                  const table = document.querySelector('#veiculoPedidoLista') ||
+                    [...document.querySelectorAll('table')].find(candidate => {
+                      const candidateHeaders = [...candidate.querySelectorAll(
+                        'thead th, tr:first-child th')]
+                        .map(cell => normalize(cell.textContent));
+                      return candidateHeaders.some(header => header.includes('PLACA')) &&
+                        candidateHeaders.some(header => header.includes('RENAVAM'));
+                    });
                   if (!table) return 'missing_grid';
                   let headerCells = [...table.querySelectorAll('thead th')];
                   if (!headerCells.length) {
@@ -2840,9 +3121,9 @@ public partial class RntrcPortalWindow : Window
                     headerCells = firstRow ? [...firstRow.querySelectorAll('th, td')] : [];
                   }
                   const headers = headerCells.map(cell => normalize(cell.textContent));
-                  const operationIndex = headers.findIndex(h => h === 'OPERACAO');
-                  const plateIndex = headers.findIndex(h => h === 'PLACA');
-                  const renavamIndex = headers.findIndex(h => h === 'RENAVAM');
+                  const operationIndex = headers.findIndex(h => h.includes('OPERACAO'));
+                  const plateIndex = headers.findIndex(h => h.includes('PLACA'));
+                  const renavamIndex = headers.findIndex(h => h.includes('RENAVAM'));
                   if (plateIndex < 0 || renavamIndex < 0) return 'missing_grid';
                   const rows = [...table.querySelectorAll('tbody tr, tr')]
                     .filter((row, index, all) => row.querySelector('td') && all.indexOf(row) === index);
@@ -2856,12 +3137,19 @@ public partial class RntrcPortalWindow : Window
                     if (operationIndex >= 0 && normalize(cells[operationIndex]?.textContent) === 'EXCLUSAO') {
                       return 'already_changed';
                     }
-                    const controls = [...row.querySelectorAll('a, button')].filter(visible);
+                    const controls = [...row.querySelectorAll(
+                      'a, button, input[type="button"], input[type="submit"], [role="button"]')]
+                      .filter(visible);
                     const remove = controls.find(control => {
                       const identity = normalize([
                         control.innerText,
+                        control.textContent,
+                        control.value,
                         control.title,
                         control.getAttribute('aria-label'),
+                        control.getAttribute('data-original-title'),
+                        control.getAttribute('data-action'),
+                        control.getAttribute('onclick'),
                         control.className
                       ].join(' '));
                       return identity.includes('EXCLUIR') || identity.includes('REMOVER') ||
@@ -2871,12 +3159,27 @@ public partial class RntrcPortalWindow : Window
                     remove.click();
                     return 'found';
                   }
-                  const next = [...document.querySelectorAll('a#Proximo[href*="PageIndex="]')]
-                    .find(link =>
-                      visible(link) &&
-                      !link.classList.contains('disabled') &&
-                      link.getAttribute('aria-disabled') !== 'true' &&
-                      !link.closest('.disabled'));
+                  const next = [...document.querySelectorAll(
+                    'a, button, input[type="button"], [role="button"]')]
+                    .find(link => {
+                      if (!visible(link) || link.disabled ||
+                          link.classList.contains('disabled') ||
+                          link.getAttribute('aria-disabled') === 'true' ||
+                          link.closest('.disabled')) return false;
+                      const identity = normalize([
+                        link.id,
+                        link.innerText,
+                        link.textContent,
+                        link.value,
+                        link.title,
+                        link.getAttribute('aria-label'),
+                        link.getAttribute('rel'),
+                        link.className
+                      ].join(' '));
+                      const href = String(link.getAttribute('href') || '').toUpperCase();
+                      return identity.includes('PROXIMO') || identity.includes('NEXT') ||
+                        href.includes('PAGEINDEX=');
+                    });
                   if (!next) return 'not_found';
                   next.click();
                   return 'next_page';
@@ -3045,7 +3348,7 @@ public partial class RntrcPortalWindow : Window
                             '.blockUI.blockOverlay', '.blockOverlay', '.k-loading-mask', '.preloader',
                             '.spinner-border', '.spinner-grow', '[aria-busy="true"]'
                           ];
-                          const pageBusy = document.readyState !== 'complete' ||
+                          const pageBusy = document.readyState === 'loading' ||
                             (window.jQuery && window.jQuery.active > 0) ||
                             busySelectors.some(selector =>
                               [...document.querySelectorAll(selector)].some(visible));
@@ -3341,6 +3644,7 @@ public partial class RntrcPortalWindow : Window
 
             var allowCreateOrderClick = createOrderAttempts < StandardActionAttempts &&
                 DateTime.UtcNow - lastCreateOrderClickUtc >= StandardActionRetryInterval;
+            var orderCreatedByCurrentFlow = createOrderAttempts > 0 ? "true" : "false";
             string? result;
             try
             {
@@ -3360,17 +3664,28 @@ public partial class RntrcPortalWindow : Window
                     '.blockUI.blockOverlay', '.blockOverlay', '.k-loading-mask', '.preloader',
                     '.spinner-border', '.spinner-grow', '[aria-busy="true"]'
                   ];
-                  const pageBusy = document.readyState !== 'complete' ||
+                  const pageBusy = document.readyState === 'loading' ||
                     (window.jQuery && window.jQuery.active > 0) ||
                     busySelectors.some(selector =>
                       [...document.querySelectorAll(selector)].some(visible));
                   if (pageBusy) return 'loading';
 
                   if (path.startsWith('/TRANSPORTADOR/PEDIDO/')) {
-                    const addVehicle = [...document.querySelectorAll('button')]
-                      .find(element => visible(element) && textOf(element) === 'ADICIONARVEICULO');
+                    const addVehicle = [...document.querySelectorAll(
+                      'button, a, input[type="button"], input[type="submit"], [role="button"]')]
+                      .find(element => visible(element) &&
+                        textOf(element).includes('ADICIONARVEICULO'));
+                    if (!addVehicle) return 'waiting_add_vehicle';
+                    if (addVehicle.disabled || addVehicle.getAttribute('aria-disabled') === 'true') {
+                      return 'add_vehicle_disabled';
+                    }
                     const correctCarrier = digits(bodyText).includes(expectedCnpj);
-                    return addVehicle && correctCarrier ? 'ready' : 'waiting_order';
+                    // A ANTT deixou de repetir o CNPJ em algumas versões da tela do pedido.
+                    // Se este fluxo acabou de selecionar a Coopertral e criar o pedido, o
+                    // endereço autenticado e o botão de veículo são evidência suficiente.
+                    return correctCarrier || {{orderCreatedByCurrentFlow}}
+                      ? 'ready'
+                      : 'waiting_order_identity';
                   }
 
                   if (path === '/TRANSPORTADOR/GERENCIARFROTA') {
@@ -3731,7 +4046,7 @@ public partial class RntrcPortalWindow : Window
                       };
                       const normalize = value => (value || '').normalize('NFD')
                         .replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-                      if (document.readyState !== 'complete' || (window.jQuery && window.jQuery.active > 0)) {
+                      if (document.readyState === 'loading' || (window.jQuery && window.jQuery.active > 0)) {
                         return 'loading';
                       }
                       if (!location.pathname.toUpperCase().startsWith('/TRANSPORTADOR/PEDIDO/')) return 'wrong_page';
@@ -3807,7 +4122,7 @@ public partial class RntrcPortalWindow : Window
                     '.blockUI.blockOverlay', '.blockOverlay', '.k-loading-mask', '.preloader',
                     '.spinner-border', '.spinner-grow', '[aria-busy="true"]'
                   ];
-                  const pageBusy = document.readyState !== 'complete' ||
+                  const pageBusy = document.readyState === 'loading' ||
                     (window.jQuery && window.jQuery.active > 0) ||
                     busySelectors.some(selector =>
                       [...document.querySelectorAll(selector)].some(visible));
@@ -4385,7 +4700,7 @@ public partial class RntrcPortalWindow : Window
                     '.blockUI.blockOverlay', '.blockOverlay', '.k-loading-mask', '.preloader',
                     '.spinner-border', '.spinner-grow', '[aria-busy="true"]'
                   ];
-                  const pageBusy = document.readyState !== 'complete' ||
+                  const pageBusy = document.readyState === 'loading' ||
                     (window.jQuery && window.jQuery.active > 0) ||
                     busySelectors.some(selector =>
                       [...document.querySelectorAll(selector)].some(visible));
@@ -4597,7 +4912,7 @@ public partial class RntrcPortalWindow : Window
                     '.blockUI.blockOverlay', '.blockOverlay', '.k-loading-mask', '.preloader',
                     '.spinner-border', '.spinner-grow', '[aria-busy="true"]'
                   ];
-                  const pageBusy = document.readyState !== 'complete' ||
+                  const pageBusy = document.readyState === 'loading' ||
                     (window.jQuery && window.jQuery.active > 0) ||
                     busySelectors.some(selector =>
                       [...document.querySelectorAll(selector)].some(visible));
@@ -4772,7 +5087,7 @@ public partial class RntrcPortalWindow : Window
                     return 'finalized';
                   }
 
-                  if (document.readyState !== 'complete' || (window.jQuery && window.jQuery.active > 0)) return 'loading';
+                  if (document.readyState === 'loading' || (window.jQuery && window.jQuery.active > 0)) return 'loading';
                   const dialogs = [...document.querySelectorAll(
                     '.bootbox.modal, .modal, .swal2-container, [role="dialog"]')].filter(visible);
                   const dialog = dialogs.find(element => normalize(element.innerText).includes('FINALIZAR'));
@@ -5939,6 +6254,7 @@ public partial class RntrcPortalWindow : Window
 
     private async Task<string?> ExecuteStringScriptAsync(string script)
     {
+        await WaitForTermsAcceptanceAsync();
         if (PortalWebView.CoreWebView2 is null)
         {
             return null;
@@ -6019,6 +6335,34 @@ public partial class RntrcPortalWindow : Window
                         : clean(element.innerText || element.textContent).slice(0, 250),
                       disabled: !!element.disabled
                     }));
+                  const tables = [...document.querySelectorAll('table')]
+                    .filter(visible)
+                    .slice(0, 20)
+                    .map(table => {
+                      const headers = [...table.querySelectorAll('thead th, tr:first-child th')]
+                        .map(cell => clean(cell.innerText || cell.textContent).slice(0, 120));
+                      const firstRows = [...table.querySelectorAll('tbody tr')].slice(0, 5);
+                      const actions = firstRows.flatMap(row =>
+                        [...row.querySelectorAll(
+                          'button, a, input[type="button"], input[type="submit"], [role="button"]')]
+                          .filter(visible)
+                          .map(element => ({
+                            selector: selectorOf(element),
+                            tag: element.tagName.toLowerCase(),
+                            id: clean(element.id),
+                            name: clean(element.getAttribute('name')),
+                            classes: clean(element.className),
+                            label: labelOf(element),
+                            text: clean(element.innerText || element.textContent || element.value).slice(0, 160),
+                            disabled: !!element.disabled || element.getAttribute('aria-disabled') === 'true'
+                          })));
+                      return {
+                        selector: selectorOf(table),
+                        headers,
+                        rowCount: table.querySelectorAll('tbody tr').length,
+                        actions
+                      };
+                    });
                   const dialogs = [...document.querySelectorAll(
                     '.modal, .bootbox, .swal2-container, .jconfirm, .ui-dialog, [role="dialog"]')]
                     .filter(visible)
@@ -6040,6 +6384,7 @@ public partial class RntrcPortalWindow : Window
                     busy: busySelectors.some(selector =>
                       [...document.querySelectorAll(selector)].some(visible)),
                     dialogs,
+                    tables,
                     controls,
                     pageText: clean(document.body?.innerText || '').slice(0, 5000)
                   };
