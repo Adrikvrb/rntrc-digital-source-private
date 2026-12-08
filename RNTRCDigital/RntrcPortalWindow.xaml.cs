@@ -31,6 +31,7 @@ public partial class RntrcPortalWindow : Window
         "O aplicativo não conseguiu obter um extrato válido da ANTT nesta tentativa. Este e-mail contém o resumo textual das alterações realizadas. " +
         "Quando um novo extrato válido for obtido, o sistema fará o comparativo com o último extrato confirmado e indicará que as diferenças podem abranger as alterações ocorridas desde essa base.";
     private static readonly TimeSpan StandardActionRetryInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ExtractConsultRetryInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan EmptyOrderCancellationDelay = TimeSpan.FromSeconds(15);
     private readonly IReadOnlyList<RntrcVehicleOperation> _vehicles;
     private readonly CooperadoRequest? _cooperadoRequest;
@@ -1663,7 +1664,9 @@ public partial class RntrcPortalWindow : Window
                       const normalize = value => (value || '').normalize('NFD')
                         .replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
                       const path = location.pathname.toUpperCase();
-                      if (path.startsWith('/TRANSPORTADOR/')) return 'authenticated';
+                      if (path.startsWith('/TRANSPORTADOR/') || path === '/PDFVIEWER') {
+                        return 'authenticated';
+                      }
 
                       const controls = [...document.querySelectorAll('a[href], button')].filter(visible);
                       const hasAuthenticatedMenu = controls.some(element => {
@@ -3423,6 +3426,7 @@ public partial class RntrcPortalWindow : Window
             var consultAttempts = 0;
             var lastHomeActionUtc = DateTime.MinValue;
             var lastConsultClickUtc = DateTime.MinValue;
+            var lastTransporterClickUtc = DateTime.MinValue;
 
             for (var attempt = 0; attempt < StandardPortalPollAttempts; attempt++)
             {
@@ -3434,7 +3438,9 @@ public partial class RntrcPortalWindow : Window
                 var allowHomeAction = homeActionAttempts < StandardActionAttempts &&
                     DateTime.UtcNow - lastHomeActionUtc >= StandardActionRetryInterval;
                 var allowConsultClick = consultAttempts < StandardActionAttempts &&
-                    DateTime.UtcNow - lastConsultClickUtc >= StandardActionRetryInterval;
+                    DateTime.UtcNow - lastConsultClickUtc >= ExtractConsultRetryInterval;
+                var allowTransporterClick = homeActionAttempts < StandardActionAttempts &&
+                    DateTime.UtcNow - lastTransporterClickUtc >= TimeSpan.FromSeconds(8);
                 string? result;
                 try
                 {
@@ -3450,13 +3456,16 @@ public partial class RntrcPortalWindow : Window
                           const normalize = value => (value || '').normalize('NFD')
                             .replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
                           const digits = value => (value || '').replace(/\D/g, '');
-                          const textOf = element => normalize([
-                            element?.innerText,
-                            element?.textContent,
-                            element?.value,
-                            element?.title,
-                            element?.getAttribute('aria-label')
-                          ].filter(Boolean).join(' '));
+                          // innerText e textContent normalmente contêm a mesma frase.
+                          // Concatená-los transformava, por exemplo, "Transportador"
+                          // em "TransportadorTransportador" e impedia a identificação
+                          // exata dos itens mapeados do menu e do botão Consultar.
+                          const textOf = element => normalize(
+                            element?.innerText ||
+                            element?.textContent ||
+                            element?.value ||
+                            element?.title ||
+                            element?.getAttribute('aria-label') || '');
                           const expectedCnpj = {{cnpj}};
                           const path = location.pathname.toUpperCase();
                           const bodyText = document.body?.innerText || '';
@@ -3528,7 +3537,11 @@ public partial class RntrcPortalWindow : Window
 
                             const transporter = links.find(element => textOf(element) === 'TRANSPORTADOR');
                             if (transporter) {
-                              if (!{{(allowHomeAction ? "true" : "false")}}) return 'transporter_visible';
+                              // O primeiro clique abre um submenu de forma assíncrona. Não
+                              // clique novamente em seguida, pois isso fecha o mesmo submenu.
+                              if (!{{(allowTransporterClick ? "true" : "false")}}) {
+                                return 'documents_waiting';
+                              }
                               transporter.click();
                               return 'transporter_clicked';
                             }
@@ -3556,6 +3569,10 @@ public partial class RntrcPortalWindow : Window
                 {
                     homeActionAttempts++;
                     lastHomeActionUtc = DateTime.UtcNow;
+                    if (result == "transporter_clicked")
+                    {
+                        lastTransporterClickUtc = DateTime.UtcNow;
+                    }
                     ReportStatus(result switch
                     {
                         "menu_clicked" => "Menu do RNTRC aberto. Localizando Transportador.",
@@ -3610,7 +3627,7 @@ public partial class RntrcPortalWindow : Window
                 }
 
                 if (result == "consult_visible" && consultAttempts >= StandardActionAttempts &&
-                    DateTime.UtcNow - lastConsultClickUtc >= StandardActionRetryInterval)
+                    DateTime.UtcNow - lastConsultClickUtc >= ExtractConsultRetryInterval)
                 {
                     break;
                 }
@@ -3627,6 +3644,7 @@ public partial class RntrcPortalWindow : Window
 
             const string finalFailureMessage =
                 "Não foi possível chegar à emissão do extrato após as tentativas previstas. A ANTT pode estar lenta ou ter alterado a tela.";
+            ScheduleFailureDiagnostic(finalFailureMessage, null);
             if (!await SendEmailWithoutPdfAsync(finalFailureMessage))
             {
                 _automationPaused = true;
@@ -5320,6 +5338,13 @@ public partial class RntrcPortalWindow : Window
             if (PortalWebView.Source is { } currentUri &&
                 TryGetDirectExtractUri(currentUri, out _))
             {
+                if (currentUri.AbsolutePath.Equals("/PdfViewer", StringComparison.OrdinalIgnoreCase))
+                {
+                    // O PdfViewer inicializa a geração autenticada do documento. A
+                    // ANTT passou a devolver HTTP 500 quando o endpoint final é lido
+                    // antes de essa página terminar sua preparação.
+                    await Task.Delay(TimeSpan.FromSeconds(2));
+                }
                 _extractDownloadRequested = true;
                 ReportStatus("Visualizador do extrato reconhecido. Baixando o PDF autenticado da ANTT.");
                 if (!await DownloadExtractFromViewerAsync(currentUri))
@@ -5399,6 +5424,22 @@ public partial class RntrcPortalWindow : Window
                         return 'evaluation_dismissed';
                       }
 
+                      const mappedExtractSelector =
+                        'div.card-body:nth-of-type(2) > div.row.pull-right:nth-of-type(3) > ' +
+                        'div.col-sm-auto:nth-of-type(2) > div.form-group > button.btn.btn-blue';
+                      const mappedExtractButton = document.querySelector(mappedExtractSelector);
+                      const mappedExtractText = controlText(mappedExtractButton);
+                      if (visible(mappedExtractButton) && !mappedExtractButton.disabled &&
+                          mappedExtractButton.getAttribute('aria-disabled') !== 'true' &&
+                          mappedExtractText.includes('EMITIREXTRATO')) {
+                        if (!{{(allowExtractClick ? "true" : "false")}}) {
+                          return 'mapped_extract_visible';
+                        }
+                        mappedExtractButton.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
+                        mappedExtractButton.click();
+                        return 'mapped_clicked';
+                      }
+
                       const candidates = [...document.querySelectorAll(
                         'a, button, input[type="button"], input[type="submit"], [role="button"]')]
                         .filter(element => visible(element) && !element.disabled &&
@@ -5467,12 +5508,14 @@ public partial class RntrcPortalWindow : Window
                 return;
             }
 
-            if (result == "clicked")
+            if (result is "clicked" or "mapped_clicked")
             {
                 extractAttempts++;
                 lastExtractClickUtc = DateTime.UtcNow;
                 ReportStatus(extractAttempts == 1
-                    ? "Extrato solicitado à ANTT. Aguardando a nova tela ou o início do download."
+                    ? result == "mapped_clicked"
+                        ? "Botão Emitir Extrato mapeado acionado. Aguardando a abertura do PdfViewer."
+                        : "Extrato solicitado à ANTT. Aguardando a nova tela ou o início do download."
                     : $"O visualizador não abriu; repetindo Emitir Extrato ({extractAttempts}/{StandardActionAttempts}).");
             }
             else if (result?.StartsWith("error:", StringComparison.Ordinal) == true)
@@ -5499,7 +5542,8 @@ public partial class RntrcPortalWindow : Window
                 return;
             }
 
-            if (result == "extract_visible" && extractAttempts >= StandardActionAttempts &&
+            if ((result is "extract_visible" or "mapped_extract_visible") &&
+                extractAttempts >= StandardActionAttempts &&
                 DateTime.UtcNow - lastExtractClickUtc >= StandardActionRetryInterval)
             {
                 var failureMessage =
@@ -5526,7 +5570,7 @@ public partial class RntrcPortalWindow : Window
         }
     }
 
-    private async void CoreWebView2_NewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+    private void CoreWebView2_NewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
     {
         if (_mappingMode)
         {
@@ -5558,32 +5602,45 @@ public partial class RntrcPortalWindow : Window
             return;
         }
 
-        var deferral = e.GetDeferral();
+        // O evento precisa terminar antes de consultarmos cookies ou executarmos
+        // JavaScript no WebView2. Manter o deferral aberto durante o download pode
+        // bloquear o próprio navegador e deixar a tela parada indefinidamente em
+        // "PdfViewer recebido".
+        e.Handled = true;
+        _extractDownloadRequested = true;
+        ReportStatus("PdfViewer recebido. Aguardando a ANTT preparar o arquivo para download.");
+        _ = ProcessExtractViewerAsync(viewerUri);
+    }
+
+    private async Task ProcessExtractViewerAsync(Uri viewerUri)
+    {
         try
         {
-            e.Handled = true;
-            _extractDownloadRequested = true;
-            ReportStatus("Visualizador do extrato reconhecido. Aguardando a ANTT preparar o PDF.");
-
-            // O evento de nova janela acontece antes de a geração terminar e antes
-            // de a avaliação opcional desaparecer. Um pequeno intervalo evita ler
-            // a resposta HTML provisória como se fosse o documento final.
-            await Task.Delay(500);
+            // O mapeamento confirma que /PdfViewer nasce logo depois do clique. A
+            // geração do PDF é assíncrona; aguardar evita consultar o endpoint
+            // autenticado enquanto ele ainda responde HTTP 500.
+            await Task.Delay(TimeSpan.FromSeconds(2));
 
             if (!await DownloadExtractFromViewerAsync(viewerUri))
             {
                 _extractDownloadRequested = false;
-                e.Handled = _hideAutomationWindow;
                 _automationPaused = true;
                 ReportStatus(
-                    "Não foi possível baixar automaticamente o extrato. Mantive a nova tela da ANTT disponível para tentativa manual.",
+                    "O PdfViewer abriu, mas o arquivo não ficou disponível para download automático.",
                     OperationStatus.Error,
                     addToHistory: true);
             }
         }
-        finally
+        catch (Exception ex)
         {
-            deferral.Complete();
+            _extractDownloadRequested = false;
+            var failureMessage =
+                "Falha ao processar o visualizador do extrato da ANTT: " + ex.Message;
+            if (!await SendEmailWithoutPdfAsync(failureMessage))
+            {
+                _automationPaused = true;
+                ReportStatus(failureMessage, OperationStatus.Error, addToHistory: true);
+            }
         }
     }
 
