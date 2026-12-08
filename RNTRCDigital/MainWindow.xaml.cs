@@ -72,6 +72,7 @@ public partial class MainWindow : Window
     private string? _pendingUpdateVersion;
 
     private bool IsUpdateRestartCommitted => _updateRestartRequested || _isApplyingUpdate;
+    private bool CanUsePortalMapping => _govSessionAuthenticated && _isAdministrator;
 
     public MainWindow()
     {
@@ -461,8 +462,8 @@ public partial class MainWindow : Window
         AddExclusionButton.IsEnabled = canStartActivity;
         VehicleItemsControl.IsEnabled = canStartActivity;
         ConfirmationCheckBox.IsEnabled = canStartActivity;
-        OpenMappingButton.IsEnabled = canStartActivity && _isAdministrator;
-        SidebarMappingButton.IsEnabled = canStartActivity && _isAdministrator;
+        OpenMappingButton.IsEnabled = canStartActivity && CanUsePortalMapping;
+        SidebarMappingButton.IsEnabled = canStartActivity && CanUsePortalMapping;
         GmailSettingsButton.IsEnabled = canStartActivity && _isAdministrator;
         CooperadoPanel.SetAvailability(
             CanManageCooperados,
@@ -776,7 +777,8 @@ public partial class MainWindow : Window
         var portalWindow = new RntrcPortalWindow(
             extractOnlyMode: true,
             hideAutomationWindow: !_isAdministrator,
-            allowGmailBrowserFallback: _isAdministrator)
+            allowGmailBrowserFallback: _isAdministrator,
+            authenticatedGovUserName: _authenticatedGovUserName)
         {
             Owner = this
         };
@@ -2715,14 +2717,16 @@ public partial class MainWindow : Window
 
     private void OpenMappingWindow()
     {
-        if (IsUpdateRestartCommitted || !_govSessionAuthenticated || !_isAdministrator)
+        if (IsUpdateRestartCommitted || !CanUsePortalMapping)
         {
             WorkflowStatusText.Text = "Mapeamento restrito à conta administradora.";
             WorkflowStatusText.Foreground = (Brush)FindResource("DangerBrush");
             return;
         }
 
-        var portalWindow = new RntrcPortalWindow(mappingMode: true)
+        var portalWindow = new RntrcPortalWindow(
+            mappingMode: true,
+            authenticatedGovUserName: _authenticatedGovUserName)
         {
             Owner = this
         };
@@ -2868,15 +2872,16 @@ public partial class MainWindow : Window
 
     private void ApplyAuthenticatedRoleUi()
     {
-        var mappingVisibility = _isAdministrator ? Visibility.Visible : Visibility.Collapsed;
+        var mappingVisibility = CanUsePortalMapping ? Visibility.Visible : Visibility.Collapsed;
         SidebarMappingButton.Visibility = mappingVisibility;
         OpenMappingButton.Visibility = mappingVisibility;
-        GmailSettingsButton.Visibility = mappingVisibility;
-        GmailSettingsStatusText.Visibility = mappingVisibility;
-        ConnectedUsersNavButton.Visibility = mappingVisibility;
-        VehicleAnalysisNavButton.Visibility = mappingVisibility;
-        DatabaseInfoNavButton.Visibility = mappingVisibility;
-        AccessValidationNavButton.Visibility = mappingVisibility;
+        var administratorVisibility = _isAdministrator ? Visibility.Visible : Visibility.Collapsed;
+        GmailSettingsButton.Visibility = administratorVisibility;
+        GmailSettingsStatusText.Visibility = administratorVisibility;
+        ConnectedUsersNavButton.Visibility = administratorVisibility;
+        VehicleAnalysisNavButton.Visibility = administratorVisibility;
+        DatabaseInfoNavButton.Visibility = administratorVisibility;
+        AccessValidationNavButton.Visibility = administratorVisibility;
         var cooperadoVisibility = CanManageCooperados ? Visibility.Visible : Visibility.Collapsed;
         CooperadoNavButton.Visibility = cooperadoVisibility;
         HistoryCooperadosMenuButton.Visibility = cooperadoVisibility;

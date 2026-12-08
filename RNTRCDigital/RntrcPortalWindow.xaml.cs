@@ -115,6 +115,7 @@ public partial class RntrcPortalWindow : Window
     private string? _lastPortalErrorMessage;
     private DateTime _lastPortalErrorAtUtc;
     private string? _mappingLogPath;
+    private bool _mappingSessionContextLogged;
     private bool _cancelOpenOrderStarted;
     private bool _cancelSearchSubmitted;
     private int _cancelResultWithoutEditChecks;
@@ -179,7 +180,8 @@ public partial class RntrcPortalWindow : Window
         string? authenticatedGovUserName = null,
         DateTime? scheduledExtractAt = null,
         RntrcPortalWindow? authorizedCooperadoSession = null,
-        bool cancelOnlyAlterationOrder = false)
+        bool cancelOnlyAlterationOrder = false,
+        bool mappingUsesCertificate = false)
     {
         InitializeComponent();
         _fleetExtractAuditService = new FleetExtractAuditService(_historyStorageService);
@@ -204,6 +206,14 @@ public partial class RntrcPortalWindow : Window
         _requestingGovUserName = string.IsNullOrWhiteSpace(authenticatedGovUserName)
             ? "Conta gov.br"
             : authenticatedGovUserName.Trim();
+        if (mappingMode)
+        {
+            IsCertificateSession = mappingUsesCertificate;
+            IsAdministratorSession = !mappingUsesCertificate;
+            AuthenticatedGovUserName = mappingUsesCertificate
+                ? "CERTIFICADO"
+                : _requestingGovUserName;
+        }
         if (_hideAutomationWindow)
         {
             WindowStartupLocation = WindowStartupLocation.Manual;
@@ -213,7 +223,9 @@ public partial class RntrcPortalWindow : Window
             ShowActivated = false;
         }
         MappingButton.Visibility = mappingMode ? Visibility.Visible : Visibility.Collapsed;
-        HeaderSessionText.Text = mappingMode || cancelOpenOrderMode || extractOnlyMode || cooperadoCatalogMode ||
+        HeaderSessionText.Text = mappingMode && IsCertificateSession
+            ? "SESSÃO POR CERTIFICADO REUTILIZADA"
+            : mappingMode || cancelOpenOrderMode || extractOnlyMode || cooperadoCatalogMode ||
             _cooperadoRequests.Count > 0 || _vehicles.Count > 0
             ? "SESSÃO GOV.BR REUTILIZADA"
             : "LOGIN PESSOAL PELO GOV.BR";
@@ -439,16 +451,22 @@ public partial class RntrcPortalWindow : Window
             return;
         }
 
+        var host = PortalWebView.Source?.Host ?? string.Empty;
+        var isRntrcPortal = host.Contains("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase);
+        var recoverablePortalInterruption = !e.IsSuccess && isRntrcPortal &&
+            e.WebErrorStatus is CoreWebView2WebErrorStatus.OperationCanceled or
+                CoreWebView2WebErrorStatus.ConnectionAborted &&
+            await HasUsablePortalDocumentAsync();
         var http503Detected = e.HttpStatusCode == 503 ||
             (e.IsSuccess && await IsPortalUnavailablePageAsync());
         if (_keepAliveAfterLogin && !_authenticationCompletedRaised &&
-            (!e.IsSuccess || http503Detected))
+            ((!e.IsSuccess && !recoverablePortalInterruption) || http503Detected))
         {
             await RecoverInitialPortalAvailabilityAsync(http503Detected);
             return;
         }
 
-        if (!e.IsSuccess)
+        if (!e.IsSuccess && !recoverablePortalInterruption)
         {
             ReportStatus("O portal não respondeu. Verifique a internet e use o botão Atualizar.", OperationStatus.Error, addToHistory: true);
             if (_hideAutomationWindow)
@@ -460,8 +478,6 @@ public partial class RntrcPortalWindow : Window
 
         _portalAvailabilityRetryCount = 0;
 
-        var host = PortalWebView.Source?.Host ?? string.Empty;
-        var isRntrcPortal = host.Contains("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase);
         var requiresPreAuthenticatedSession =
             _mappingMode || _cancelOpenOrderMode || _extractOnlyMode || _cooperadoCatalogMode ||
             _cooperadoRequests.Count > 0 || _vehicles.Count > 0;
@@ -498,6 +514,7 @@ public partial class RntrcPortalWindow : Window
                     return;
                 }
                 AuthenticatedSessionDetected = true;
+                AppendMappingSessionContext();
             }
             else if (await DetectAuthenticatedSessionAsync())
             {
@@ -556,6 +573,32 @@ public partial class RntrcPortalWindow : Window
         else if (!_mappingMode && isRntrcPortal && _vehicles.Count > 0)
         {
             await TryRunAutomaticFlowAsync();
+        }
+    }
+
+    private async Task<bool> HasUsablePortalDocumentAsync()
+    {
+        if (PortalWebView.CoreWebView2 is null || !IsOnRntrcPortal())
+        {
+            return false;
+        }
+
+        try
+        {
+            await Task.Delay(200);
+            var result = await PortalWebView.ExecuteScriptAsync("""
+                (() => {
+                  const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+                  const hasPortalStructure = !!document.querySelector(
+                    'nav, .navbar, .container-fluid, form, .card, main');
+                  return text.length >= 40 && hasPortalStructure ? 'usable' : 'empty';
+                })()
+                """);
+            return JsonSerializer.Deserialize<string>(result) == "usable";
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -2546,7 +2589,7 @@ public partial class RntrcPortalWindow : Window
             var allowTransferExclusionClick = transferExclusionAttempts < StandardActionAttempts &&
                 DateTime.UtcNow - lastTransferExclusionClickUtc >= StandardActionRetryInterval;
             var allowTransferInclusionClick = transferInclusionAttempts < StandardActionAttempts &&
-                DateTime.UtcNow - lastTransferInclusionClickUtc >= StandardActionRetryInterval;
+                DateTime.UtcNow - lastTransferInclusionClickUtc >= TimeSpan.FromSeconds(5);
             string? result;
             try
             {
@@ -2587,6 +2630,12 @@ public partial class RntrcPortalWindow : Window
                     return message && (errorStyle ||
                       /(ERRO|FALHA|INVALID|JA CADASTRAD|DUPLICAD|OBRIGATOR|NAO LOCALIZAD|RECUSAD|BLOQUEAD|INCONSIST|IMPOSSIVEL|INDISPONIVEL|NAO PERMITID|DIVERG)/.test(normalized));
                   });
+                  const success = candidates.find(element => {
+                    if (!visible(element)) return false;
+                    const message = normalizeCode(element.innerText || element.textContent);
+                    return message.includes('REGISTROINCLUIDOCOMSUCESSO') ||
+                      (message.includes('INCLUID') && message.includes('SUCESSO'));
+                  });
                   const dialogs = [...document.querySelectorAll(
                     '.modal, .swal2-container, [role="dialog"], .bootbox, .jconfirm, .alert-warning')]
                     .filter(visible);
@@ -2622,44 +2671,45 @@ public partial class RntrcPortalWindow : Window
                     return 'transfer_clicked';
                   }
 
+                  const mappedMovementDialog = dialogs.find(element => {
+                    const text = normalizeCode(element.innerText || element.textContent);
+                    return text.includes('PEDIDODEMOVIMENTACAODEFROTA') ||
+                      text.includes('CONFIRMAREXCLUSAO') ||
+                      text.includes('CONFIRMARINCLUSAO');
+                  });
+                  // A ANTT pode manter o modal e o botão abertos mesmo depois de gravar
+                  // a movimentação. O sucesso precisa prevalecer sobre avisos residuais
+                  // e impedir um segundo clique que duplicaria a mesma placa no pedido.
+                  if ({{transferAlreadyConfirmed}} && success) return 'transfer_success';
                   if (error) return 'error:' + normalizeText(error.innerText || error.textContent).slice(0, 500);
+                  if (!{{transferAlreadyConfirmed}} && mappedMovementDialog) {
+                    return 'transfer_stage_detected';
+                  }
 
                   if ({{transferAlreadyConfirmed}}) {
-                    const actionButtons = [...document.querySelectorAll(
-                      'button, input[type="submit"], input[type="button"]')]
+                    const movementDialog = mappedMovementDialog;
+                    // O portal deixa classes "active" antigas em painéis internos ocultos.
+                    // Usamos o modal inteiro e filtramos cada controle pela visibilidade real.
+                    const movementScope = movementDialog;
+                    const movementText = normalizeCode(
+                      movementScope?.innerText || movementScope?.textContent);
+                    const movementIdentityMatches =
+                      movementText.includes(expectedPlate) &&
+                      movementText.includes(expectedRenavam);
+                    const controlCode = element => normalizeCode([
+                      element?.innerText,
+                      element?.textContent,
+                      element?.value,
+                      element?.title,
+                      element?.getAttribute('aria-label')
+                    ].filter(Boolean).join(' '));
+                    const actionButtons = [...(movementScope?.querySelectorAll(
+                      'button, input[type="submit"], input[type="button"], [role="button"]') || [])]
                       .filter(element => visible(element) && !element.disabled)
                       .map(element => ({
                         element,
-                        text: normalizeCode(element.innerText || element.value)
+                        text: controlCode(element)
                       }));
-
-                    const confirmExclusion = actionButtons.find(item =>
-                      item.text === 'CONFIRMAREXCLUSAO');
-                    if (confirmExclusion) {
-                      if (!{{(allowTransferExclusionClick ? "true" : "false")}}) {
-                        return 'transfer_exclusion_visible';
-                      }
-                      confirmExclusion.element.click();
-                      return 'transfer_exclusion_clicked';
-                    }
-
-                    const confirmInclusion = actionButtons.find(item =>
-                      item.text === 'CONFIRMARINCLUSAO');
-                    if (confirmInclusion) {
-                      if (!{{(allowTransferInclusionClick ? "true" : "false")}}) {
-                        return 'transfer_inclusion_visible';
-                      }
-                      confirmInclusion.element.click();
-                      return 'transfer_inclusion_clicked';
-                    }
-
-                    const success = candidates.find(element => {
-                      if (!visible(element)) return false;
-                      const message = normalizeCode(element.innerText || element.textContent);
-                      return message.includes('REGISTROINCLUIDOCOMSUCESSO') ||
-                        (message.includes('INCLUID') && message.includes('SUCESSO'));
-                    });
-                    if (success) return 'transfer_success';
 
                     const table = document.querySelector('#veiculoPedidoLista');
                     if (table) {
@@ -2688,7 +2738,51 @@ public partial class RntrcPortalWindow : Window
                       }
                     }
 
-                    return 'transfer_waiting';
+                    const confirmExclusion = actionButtons.find(item =>
+                      item.text.includes('CONFIRMAREXCLUSAO'));
+                    if (confirmExclusion) {
+                      if (!movementIdentityMatches) {
+                        return 'transfer_vehicle_loading';
+                      }
+                      if (!{{(allowTransferExclusionClick ? "true" : "false")}}) {
+                        return 'transfer_exclusion_visible';
+                      }
+                      confirmExclusion.element.click();
+                      return 'transfer_exclusion_clicked';
+                    }
+
+                    const confirmInclusion = actionButtons.find(item =>
+                      item.text.includes('CONFIRMARINCLUSAO'));
+                    if (confirmInclusion) {
+                      const fieldIdentity = input => normalizeCode([
+                        input.id,
+                        input.name,
+                        input.getAttribute('aria-label'),
+                        input.closest('.form-group')?.querySelector('label')?.innerText
+                      ].filter(Boolean).join(' '));
+                      const movementInputs = [...movementScope.querySelectorAll('input')]
+                        .filter(visible);
+                      const movementPlate = movementInputs.find(input =>
+                        fieldIdentity(input).includes('PLACA'));
+                      const movementRenavam = movementInputs.find(input =>
+                        fieldIdentity(input).includes('RENAVAM'));
+                      const identityLoaded = movementPlate && movementRenavam;
+                      if (identityLoaded &&
+                          (normalizeCode(movementPlate.value) !== expectedPlate ||
+                           normalizeCode(movementRenavam.value) !== expectedRenavam)) {
+                        return 'transfer_vehicle_loading';
+                      }
+                      if (!identityLoaded && !movementIdentityMatches) {
+                        return 'transfer_vehicle_loading';
+                      }
+                      if (!{{(allowTransferInclusionClick ? "true" : "false")}}) {
+                        return 'transfer_inclusion_visible';
+                      }
+                      confirmInclusion.element.click();
+                      return 'transfer_inclusion_clicked';
+                    }
+
+                    return movementDialog ? 'transfer_waiting' : 'transfer_commit_waiting';
                   }
 
                   const modal = dialogs.find(element =>
@@ -2750,6 +2844,18 @@ public partial class RntrcPortalWindow : Window
                 continue;
             }
 
+            if (result == "transfer_stage_detected")
+            {
+                transferConfirmed = true;
+                closedOrRejectedChecks = 0;
+                ReportStatus(
+                    "A ANTT já avançou para o pedido de movimentação. Retomando a sequência pela etapa exibida.",
+                    OperationStatus.Information,
+                    vehicle);
+                await Task.Delay(StandardPortalPollDelayMs);
+                continue;
+            }
+
             if (result == "transfer_clicked")
             {
                 transferDialogAttempts++;
@@ -2803,7 +2909,7 @@ public partial class RntrcPortalWindow : Window
                 return true;
             }
 
-            if (result is "loading" or "transfer_waiting")
+            if (result is "loading" or "transfer_waiting" or "transfer_commit_waiting" or "transfer_vehicle_loading")
             {
                 closedOrRejectedChecks = 0;
                 if (!loadingStatusShown)
@@ -2813,6 +2919,13 @@ public partial class RntrcPortalWindow : Window
                         transferConfirmed
                             ? "Aguardando a ANTT concluir a retirada do vínculo anterior e recarregar os dados do veículo."
                             : "Aguardando a ANTT concluir o carregamento dos dados do veículo.",
+                        OperationStatus.Information,
+                        vehicle);
+                }
+                else if (result == "transfer_vehicle_loading" && attempt is 20 or 40)
+                {
+                    ReportStatus(
+                        "A etapa de inclusão da movimentação ainda está carregando os dados da placa e do RENAVAM. Aguardando antes de confirmar.",
                         OperationStatus.Information,
                         vehicle);
                 }
@@ -3337,9 +3450,13 @@ public partial class RntrcPortalWindow : Window
                           const normalize = value => (value || '').normalize('NFD')
                             .replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
                           const digits = value => (value || '').replace(/\D/g, '');
-                          const textOf = element => normalize(
-                            element?.innerText || element?.value || element?.title ||
-                            element?.getAttribute('aria-label'));
+                          const textOf = element => normalize([
+                            element?.innerText,
+                            element?.textContent,
+                            element?.value,
+                            element?.title,
+                            element?.getAttribute('aria-label')
+                          ].filter(Boolean).join(' '));
                           const expectedCnpj = {{cnpj}};
                           const path = location.pathname.toUpperCase();
                           const bodyText = document.body?.innerText || '';
@@ -3384,8 +3501,12 @@ public partial class RntrcPortalWindow : Window
                             }
 
                             const controls = [...document.querySelectorAll(
-                              'a[href], button, input[type="button"], input[type="submit"]')].filter(visible);
-                            const extract = controls.find(element => textOf(element).includes('EMITIREXTRATO'));
+                              'a, button, input[type="button"], input[type="submit"], [role="button"]')]
+                              .filter(element => visible(element) && !element.disabled &&
+                                element.getAttribute('aria-disabled') !== 'true');
+                            const extract = controls.find(element =>
+                              textOf(element).includes('EMITIREXTRATO') &&
+                              !element.closest('nav, .navbar, .sidebar, .menu'));
                             if (extract && !extract.disabled) return 'extract_ready';
 
                             const consult = controls.find(element => textOf(element) === 'CONSULTAR');
@@ -3458,20 +3579,12 @@ public partial class RntrcPortalWindow : Window
                 {
                     _finalizationOpened = true;
                     ReportStatus(
-                        "Cadastro da Coopertral carregado. Baixando o extrato atualizado.",
+                        "Cadastro da Coopertral carregado. Solicitando o extrato atualizado pelo fluxo oficial da ANTT.",
                         OperationStatus.Success);
 
-                    _extractDownloadRequested = true;
-                    if (!await DownloadExtractFromViewerAsync(
-                            CreateCurrentExtractUri(),
-                            pauseAutomationOnFailure: false))
-                    {
-                        _extractDownloadRequested = false;
-                        ReportStatus(
-                            "O acesso direto demorou a responder. Tentando novamente pelo botão Emitir Extrato.",
-                            OperationStatus.Information);
-                        await TryRequestExtractDownloadAsync();
-                    }
+                    // A versão atual do portal somente prepara o PDF depois do clique
+                    // em Emitir Extrato e abre /PdfViewer em uma nova janela.
+                    await TryRequestExtractDownloadAsync();
                     return;
                 }
                 else if (result == "cnpj_option_missing")
@@ -5192,6 +5305,7 @@ public partial class RntrcPortalWindow : Window
 
         var evaluationAttempts = 0;
         var extractAttempts = 0;
+        var directFallbackAttempted = false;
         var lastEvaluationClickUtc = DateTime.MinValue;
         var lastExtractClickUtc = DateTime.MinValue;
 
@@ -5215,6 +5329,26 @@ public partial class RntrcPortalWindow : Window
                 return;
             }
 
+            if (_extractOnlyMode && _finalizationOpened && !directFallbackAttempted && attempt >= 20)
+            {
+                directFallbackAttempted = true;
+                ReportStatus(
+                    "O botão oficial demorou a responder. Tentando obter o mesmo extrato pelo endereço autenticado da ANTT.",
+                    OperationStatus.Information);
+                _extractDownloadRequested = true;
+                if (await DownloadExtractFromViewerAsync(
+                        CreateCurrentExtractUri(),
+                        pauseAutomationOnFailure: false))
+                {
+                    return;
+                }
+
+                _extractDownloadRequested = false;
+                ReportStatus(
+                    "A contingência direta ainda não liberou o PDF. Retomando a procura pelo botão Emitir Extrato.",
+                    OperationStatus.Information);
+            }
+
             var allowEvaluationClick = evaluationAttempts < StandardActionAttempts &&
                 DateTime.UtcNow - lastEvaluationClickUtc >= StandardActionRetryInterval;
             var allowExtractClick = extractAttempts < StandardActionAttempts &&
@@ -5228,6 +5362,13 @@ public partial class RntrcPortalWindow : Window
                       const visible = element => { if (!element || !element.isConnected) return false; const style = getComputedStyle(element); const rect = element.getBoundingClientRect(); return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0; };
                       const normalize = value => (value || '').normalize('NFD')
                         .replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+                      const controlText = element => normalize([
+                        element?.innerText,
+                        element?.textContent,
+                        element?.value,
+                        element?.title,
+                        element?.getAttribute('aria-label')
+                      ].filter(Boolean).join(' '));
 
                       const error = [...document.querySelectorAll(
                         '.toast-error, .toast-danger, .alert-danger, .validation-summary-errors, [role="alert"]')]
@@ -5259,17 +5400,22 @@ public partial class RntrcPortalWindow : Window
                       }
 
                       const candidates = [...document.querySelectorAll(
-                        'a[href], button, input[type="button"], input[type="submit"]')]
-                        .filter(visible)
-                        .map(element => ({ element, text: normalize(element.innerText || element.value || element.title) }))
+                        'a, button, input[type="button"], input[type="submit"], [role="button"]')]
+                        .filter(element => visible(element) && !element.disabled &&
+                          element.getAttribute('aria-disabled') !== 'true')
+                        .map(element => ({ element, text: controlText(element) }))
                         .filter(item => item.text.includes('EXTRATO'));
                       const download = candidates.find(item =>
+                        item.text.includes('EMITIREXTRATO') &&
+                        !item.element.closest('nav, .navbar, .sidebar, .menu')) ||
+                        candidates.find(item =>
                         item.text.includes('BAIXAR') || item.text.includes('DOWNLOAD') ||
                         item.text.includes('EMITIR') || item.text.includes('GERAR')) || candidates[0];
                       if (!download) return 'waiting';
                       const href = download.element.href || download.element.getAttribute('href');
                       if (href) return 'href:' + new URL(href, document.baseURI).href;
                       if (!{{(allowExtractClick ? "true" : "false")}}) return 'extract_visible';
+                      download.element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
                       download.element.click();
                       return 'clicked';
                     })()
@@ -5372,6 +5518,7 @@ public partial class RntrcPortalWindow : Window
         var finalFailureMessage = _extractOnlyMode
             ? "A consulta terminou, mas não encontrei automaticamente o botão Emitir Extrato."
             : "O pedido foi finalizado, mas não encontrei automaticamente o botão do extrato.";
+        ScheduleFailureDiagnostic(finalFailureMessage, null);
         if (!await SendEmailWithoutPdfAsync(finalFailureMessage))
         {
             _automationPaused = true;
@@ -5416,7 +5563,12 @@ public partial class RntrcPortalWindow : Window
         {
             e.Handled = true;
             _extractDownloadRequested = true;
-            ReportStatus("Visualizador do extrato reconhecido. Baixando o PDF da ANTT.");
+            ReportStatus("Visualizador do extrato reconhecido. Aguardando a ANTT preparar o PDF.");
+
+            // O evento de nova janela acontece antes de a geração terminar e antes
+            // de a avaliação opcional desaparecer. Um pequeno intervalo evita ler
+            // a resposta HTML provisória como se fosse o documento final.
+            await Task.Delay(500);
 
             if (!await DownloadExtractFromViewerAsync(viewerUri))
             {
@@ -5548,7 +5700,7 @@ public partial class RntrcPortalWindow : Window
 
     private static bool IsTransientDownloadFailure(Exception exception)
     {
-        if (exception is TaskCanceledException or TimeoutException)
+        if (exception is TaskCanceledException or TimeoutException or InvalidDataException)
         {
             return true;
         }
@@ -5579,7 +5731,14 @@ public partial class RntrcPortalWindow : Window
         if (candidateUri.AbsolutePath.Equals("/PdfViewer", StringComparison.OrdinalIgnoreCase))
         {
             var nestedUrl = GetQueryParameter(candidateUri.Query, "url");
-            if (string.IsNullOrWhiteSpace(nestedUrl) || !Uri.TryCreate(candidateUri, nestedUrl, out resolvedUri!))
+            if (string.IsNullOrWhiteSpace(nestedUrl))
+            {
+                // A versão atual da ANTT abre apenas /PdfViewer, sem repetir a URL
+                // do PDF. Depois do clique oficial, o extrato da Coopertral fica
+                // disponível no endpoint autenticado conhecido.
+                resolvedUri = CreateCurrentExtractUri();
+            }
+            else if (!Uri.TryCreate(candidateUri, nestedUrl, out resolvedUri!))
             {
                 return false;
             }
@@ -6497,6 +6656,28 @@ public partial class RntrcPortalWindow : Window
         {
             // A captura continua em memória da página; uma falha de arquivo não interfere no portal.
         }
+    }
+
+    private void AppendMappingSessionContext()
+    {
+        if (!_mappingMode || _mappingSessionContextLogged || !AuthenticatedSessionDetected)
+        {
+            return;
+        }
+
+        _mappingSessionContextLogged = true;
+        AppendMappingEvent(new
+        {
+            Type = "mapping-session",
+            Authentication = IsCertificateSession
+                ? "CERTIFICADO"
+                : IsAdministratorSession
+                    ? "CPF-ADMINISTRADOR"
+                    : "CPF",
+            CarrierSelection = IsCertificateSession
+                ? "CNPJ-FIXADO-PELO-CERTIFICADO"
+                : "CNPJ-DEVE-SER-SELECIONADO"
+        });
     }
 
     private void MappingButton_Click(object sender, RoutedEventArgs e)
