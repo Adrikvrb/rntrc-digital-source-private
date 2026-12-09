@@ -101,7 +101,12 @@ public partial class MainWindow
                 authenticatedGovUserName: _authenticatedGovUserName,
                 authorizedCooperadoSession: _govSessionWindow) { Owner = this };
             portalWindow.ProcessingStatusChanged += progressHandler;
+            SetActiveOperationPortalWindow(portalWindow);
             await ShowPortalWindowUntilClosedAsync(portalWindow);
+            if (OperationWasInterrupted(portalWindow))
+            {
+                return;
+            }
             if (portalWindow.AuthenticationRequired)
             {
                 InvalidateGovSession("Sessão expirada — entre novamente");
@@ -115,7 +120,12 @@ public partial class MainWindow
         catch (Exception ex) { sourcePanel.SetStatus(SafeError.Message(ex), OperationStatus.Error); }
         finally
         {
+            if (ReferenceEquals(_activeOperationPortalWindow, portalWindow))
+            {
+                SetActiveOperationPortalWindow(null);
+            }
             if (portalWindow is not null) portalWindow.ProcessingStatusChanged -= progressHandler;
+            await CompleteRequestedInterruptionAsync();
             _isRunning = false;
             UpdateFormState();
             await CooperadoPanel.RefreshAsync();
@@ -149,7 +159,12 @@ public partial class MainWindow
                 authenticatedGovUserName: _authenticatedGovUserName,
                 authorizedCooperadoSession: _govSessionWindow) { Owner = this };
             portalWindow.ProcessingStatusChanged += CooperadoPortal_ProcessingStatusChanged;
+            SetActiveOperationPortalWindow(portalWindow);
             await ShowPortalWindowUntilClosedAsync(portalWindow);
+            if (OperationWasInterrupted(portalWindow))
+            {
+                return;
+            }
             CooperadoPanel.BindEmailId(portalWindow.PendingEmail?.Id);
             await CaptureEmailOutcomeAsync(portalWindow);
             if (portalWindow.AuthenticationRequired)
@@ -212,7 +227,12 @@ public partial class MainWindow
         }
         finally
         {
+            if (ReferenceEquals(_activeOperationPortalWindow, portalWindow))
+            {
+                SetActiveOperationPortalWindow(null);
+            }
             if (portalWindow is not null) portalWindow.ProcessingStatusChanged -= CooperadoPortal_ProcessingStatusChanged;
+            await CompleteRequestedInterruptionAsync();
             _isRunning = false;
             UpdateFormState();
             await CooperadoPanel.RefreshAsync();

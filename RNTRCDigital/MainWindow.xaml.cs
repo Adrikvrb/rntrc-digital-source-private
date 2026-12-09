@@ -61,6 +61,8 @@ public partial class MainWindow : Window
     private bool _allowApplicationExit;
     private WindowState _windowStateBeforeBackground = WindowState.Normal;
     private RntrcPortalWindow? _govSessionWindow;
+    private RntrcPortalWindow? _activeOperationPortalWindow;
+    private bool _operationInterruptionRequested;
     private bool _updateRestartPending;
     private bool _updateRestartRequested;
     private bool _updateRestartLoopActive;
@@ -87,6 +89,7 @@ public partial class MainWindow : Window
             CooperadoViewMode.Catalog);
         CooperadoPanel.BatchRequested += CooperadoPanel_BatchRequested;
         CooperadoPanel.CancelOpenOrderRequested += () => CancelOpenOrderButton_Click(CooperadoPanel, new RoutedEventArgs());
+        CooperadoPanel.InterruptRequested += RequestActiveOperationInterruption;
         CooperadoPanel.RefreshAnttRequested += CooperadoPanel_RefreshAnttRequested;
         CooperadoHistoryPanel.PrepareRequested += CooperadoHistoryPanel_PrepareRequested;
         CooperadoHistoryPanel.RefreshAnttRequested += CooperadoHistoryPanel_RefreshAnttRequested;
@@ -458,6 +461,12 @@ public partial class MainWindow : Window
         var canStartActivity = !_isRunning && !IsUpdateRestartCommitted;
         VehicleActivityBar.Visibility = _isRunning && OperationView.Visibility == Visibility.Visible
             ? Visibility.Visible : Visibility.Collapsed;
+        var interruptionVisible = _isRunning && _activeOperationPortalWindow is not null;
+        var interruptionEnabled = interruptionVisible && !_operationInterruptionRequested;
+        InterruptExecutionButton.Visibility = interruptionVisible
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        InterruptExecutionButton.IsEnabled = interruptionEnabled;
         AddInclusionButton.IsEnabled = canStartActivity;
         AddExclusionButton.IsEnabled = canStartActivity;
         VehicleItemsControl.IsEnabled = canStartActivity;
@@ -488,6 +497,144 @@ public partial class MainWindow : Window
             _govSessionAuthenticated;
         GovLoginButton.IsEnabled =
             canStartActivity && !_govLoginInProgress && !_govSessionAuthenticated;
+        CooperadoPanel.SetInterruptionAvailability(interruptionVisible, interruptionEnabled);
+    }
+
+    private void SetActiveOperationPortalWindow(RntrcPortalWindow? portalWindow)
+    {
+        _activeOperationPortalWindow = portalWindow;
+        UpdateFormState();
+    }
+
+    private void InterruptExecutionButton_Click(object sender, RoutedEventArgs e) =>
+        RequestActiveOperationInterruption();
+
+    private void RequestActiveOperationInterruption()
+    {
+        if (!_isRunning || _activeOperationPortalWindow is null ||
+            _operationInterruptionRequested)
+        {
+            return;
+        }
+
+        var confirmation = MessageBox.Show(
+            this,
+            "Interromper a execução atual?\n\n" +
+            "O aplicativo encerrará a automação e, em seguida, executará automaticamente “Cancelar pedido em cadastramento”. " +
+            "As alterações ainda não finalizadas nesse pedido serão descartadas.",
+            "Interromper execução",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirmation != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        _operationInterruptionRequested = true;
+        WorkflowStatusText.Text =
+            "Interrupção solicitada. Encerrando a automação antes de cancelar o pedido em cadastramento.";
+        WorkflowStatusText.Foreground = (Brush)FindResource("DangerBrush");
+        CooperadoPanel.SetStatus(
+            "Interrupção solicitada. Encerrando a automação antes de cancelar o pedido em cadastramento.",
+            OperationStatus.Information);
+        _activeOperationPortalWindow.RequestUserInterruption();
+        UpdateFormState();
+    }
+
+    private bool OperationWasInterrupted(RntrcPortalWindow portalWindow) =>
+        _operationInterruptionRequested || portalWindow.UserInterruptionRequested;
+
+    private async Task CompleteRequestedInterruptionAsync()
+    {
+        if (!_operationInterruptionRequested)
+        {
+            return;
+        }
+
+        _activeOperationPortalWindow = null;
+        UpdateFormState();
+        WorkflowStatusText.Text =
+            "Execução interrompida. Procurando o pedido em cadastramento para cancelamento automático.";
+        WorkflowStatusText.Foreground = (Brush)FindResource("MutedText");
+        CooperadoPanel.SetStatus(
+            "Execução interrompida. Procurando o pedido em cadastramento para cancelamento automático.");
+
+        var cancellationWindow = new RntrcPortalWindow(
+            cancelOpenOrderMode: true,
+            hideAutomationWindow: !_isAdministrator,
+            authenticatedGovUserName: _authenticatedGovUserName)
+        {
+            Owner = this
+        };
+        cancellationWindow.ActivityLogged += PortalWindow_ActivityLogged;
+        cancellationWindow.ProcessingStatusChanged += PortalWindow_ProcessingStatusChanged;
+        cancellationWindow.ProcessingStatusChanged += CooperadoPortal_ProcessingStatusChanged;
+        try
+        {
+            await ShowPortalWindowUntilClosedAsync(cancellationWindow);
+            string message;
+            OperationStatus status;
+            MessageBoxImage icon;
+            if (cancellationWindow.AuthenticationRequired)
+            {
+                InvalidateGovSession("Sessão expirada — entre novamente");
+                message = "A execução foi interrompida, mas a sessão gov.br expirou antes de confirmar o cancelamento do pedido.";
+                status = OperationStatus.Error;
+                icon = MessageBoxImage.Warning;
+            }
+            else if (cancellationWindow.OpenOrderCancelled)
+            {
+                message = "Execução interrompida e pedido em cadastramento cancelado com sucesso na ANTT.";
+                status = OperationStatus.Success;
+                icon = MessageBoxImage.Information;
+            }
+            else if (cancellationWindow.NoOpenOrderFound)
+            {
+                message = "Execução interrompida. Nenhum pedido em cadastramento permaneceu aberto para esta conta.";
+                status = OperationStatus.Success;
+                icon = MessageBoxImage.Information;
+            }
+            else
+            {
+                message = "A execução foi interrompida, mas não foi possível confirmar o cancelamento automático do pedido. " +
+                    (cancellationWindow.OpenOrderCancellationFailureMessage ??
+                     "Consulte Acompanhamento de Pedidos antes de iniciar uma nova operação.");
+                status = OperationStatus.Error;
+                icon = MessageBoxImage.Error;
+            }
+
+            WorkflowStatusText.Text = message;
+            WorkflowStatusText.Foreground = (Brush)FindResource(
+                status == OperationStatus.Success ? "SuccessBrush" : "DangerBrush");
+            CooperadoPanel.SetStatus(message, status);
+            MessageBox.Show(
+                this,
+                message,
+                status == OperationStatus.Success ? "Execução interrompida" : "Cancelamento não confirmado",
+                MessageBoxButton.OK,
+                icon);
+        }
+        catch (Exception ex)
+        {
+            var message = "A execução foi interrompida, mas o cancelamento automático falhou: " +
+                SafeError.Message(ex);
+            WorkflowStatusText.Text = message;
+            WorkflowStatusText.Foreground = (Brush)FindResource("DangerBrush");
+            CooperadoPanel.SetStatus(message, OperationStatus.Error);
+            MessageBox.Show(this, message, "Cancelamento não confirmado",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            cancellationWindow.ActivityLogged -= PortalWindow_ActivityLogged;
+            cancellationWindow.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
+            cancellationWindow.ProcessingStatusChanged -= CooperadoPortal_ProcessingStatusChanged;
+            if (cancellationWindow.IsLoaded)
+            {
+                cancellationWindow.Close();
+            }
+            _operationInterruptionRequested = false;
+        }
     }
 
     private async void ExecuteButton_Click(object sender, RoutedEventArgs e)
@@ -547,14 +694,24 @@ public partial class MainWindow : Window
                 };
                 portalWindow.ActivityLogged += PortalWindow_ActivityLogged;
                 portalWindow.ProcessingStatusChanged += PortalWindow_ProcessingStatusChanged;
+                SetActiveOperationPortalWindow(portalWindow);
                 try
                 {
                     await ShowPortalWindowUntilClosedAsync(portalWindow);
                 }
                 finally
                 {
+                    if (ReferenceEquals(_activeOperationPortalWindow, portalWindow))
+                    {
+                        SetActiveOperationPortalWindow(null);
+                    }
                     portalWindow.ActivityLogged -= PortalWindow_ActivityLogged;
                     portalWindow.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
+                }
+
+                if (OperationWasInterrupted(portalWindow))
+                {
+                    return;
                 }
 
                 if (!portalWindow.ExistingAlterationOrderDetected)
@@ -682,6 +839,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            await CompleteRequestedInterruptionAsync();
             _isRunning = false;
             ExecuteButtonIcon.Text = "\uE8FB";
             UpdateFormState();
@@ -784,9 +942,14 @@ public partial class MainWindow : Window
         };
         portalWindow.ActivityLogged += PortalWindow_ActivityLogged;
         portalWindow.ProcessingStatusChanged += PortalWindow_ProcessingStatusChanged;
+        SetActiveOperationPortalWindow(portalWindow);
         try
         {
             await ShowPortalWindowUntilClosedAsync(portalWindow);
+            if (OperationWasInterrupted(portalWindow))
+            {
+                return;
+            }
             await CaptureEmailOutcomeAsync(portalWindow);
             if (portalWindow.AuthenticationRequired)
             {
@@ -853,8 +1016,13 @@ public partial class MainWindow : Window
         }
         finally
         {
+            if (ReferenceEquals(_activeOperationPortalWindow, portalWindow))
+            {
+                SetActiveOperationPortalWindow(null);
+            }
             portalWindow.ActivityLogged -= PortalWindow_ActivityLogged;
             portalWindow.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
+            await CompleteRequestedInterruptionAsync();
             _isRunning = false;
             UpdateFormState();
             QueuePendingUpdateRestart();
@@ -1708,11 +1876,17 @@ public partial class MainWindow : Window
         };
         portalWindow.ActivityLogged += PortalWindow_ActivityLogged;
         portalWindow.ProcessingStatusChanged += PortalWindow_ProcessingStatusChanged;
+        SetActiveOperationPortalWindow(portalWindow);
         var success = false;
         var resultMessage = string.Empty;
         try
         {
             await ShowPortalWindowUntilClosedAsync(portalWindow);
+            if (OperationWasInterrupted(portalWindow))
+            {
+                resultMessage = $"A {scheduleDescription} foi interrompida pelo usuário.";
+                return;
+            }
             await CaptureEmailOutcomeAsync(portalWindow);
             success = portalWindow.EmailSent || portalWindow.ScheduledExtractAlreadyCovered;
             if (portalWindow.AuthenticationRequired)
@@ -1772,8 +1946,13 @@ public partial class MainWindow : Window
         }
         finally
         {
+            if (ReferenceEquals(_activeOperationPortalWindow, portalWindow))
+            {
+                SetActiveOperationPortalWindow(null);
+            }
             portalWindow.ActivityLogged -= PortalWindow_ActivityLogged;
             portalWindow.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
+            await CompleteRequestedInterruptionAsync();
             try
             {
                 await _scheduledExtractCoordinatorService.CompleteAsync(

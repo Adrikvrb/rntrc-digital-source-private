@@ -44,6 +44,7 @@ public partial class CooperadoView : UserControl
 
     public event Action<IReadOnlyList<CooperadoRequest>>? BatchRequested;
     public event Action? CancelOpenOrderRequested;
+    public event Action? InterruptRequested;
     public event Action? RefreshAnttRequested;
     public event Action<CooperadoRequest>? PrepareRequested;
 
@@ -135,6 +136,19 @@ public partial class CooperadoView : UserControl
             ApplyFilters();
         }
         UpdateForm();
+    }
+
+    public void SetInterruptionAvailability(bool visible, bool enabled)
+    {
+        if (InterruptCooperadoExecutionButton is null)
+        {
+            return;
+        }
+
+        InterruptCooperadoExecutionButton.Visibility = visible
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        InterruptCooperadoExecutionButton.IsEnabled = enabled;
     }
 
     private void UpdateActivityIndicator()
@@ -543,6 +557,8 @@ public partial class CooperadoView : UserControl
     {
         if (!_busy && _authorized()) CancelOpenOrderRequested?.Invoke();
     }
+    private void InterruptExecution_Click(object sender, RoutedEventArgs e) =>
+        InterruptRequested?.Invoke();
     private void RemoveCooperado_Click(object sender, RoutedEventArgs e)
     {
         if (_busy || sender is not FrameworkElement { DataContext: CooperadoRequestItem item }) return;

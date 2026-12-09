@@ -218,6 +218,17 @@
                                 <TextBlock x:Name="CooperadoWorkflowPercentText" Grid.Column="1" FontSize="12"
                                            FontWeight="Bold" VerticalAlignment="Center" Text="0%" />
                             </Grid>
+                            <Button x:Name="InterruptCooperadoExecutionButton"
+                                    Margin="0,12,0,0" Width="166" Height="34"
+                                    HorizontalAlignment="Left" Visibility="Collapsed"
+                                    Style="{StaticResource CompactActionButtonStyle}"
+                                    Background="#FCE9E7" Foreground="{StaticResource DangerBrush}"
+                                    BorderBrush="#E6B5B2" Click="InterruptExecution_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Margin="0,0,7,0" FontSize="10" Text="■" />
+                                    <TextBlock Text="Interromper execução" />
+                                </StackPanel>
+                            </Button>
                             <ProgressBar x:Name="OperationProgress" Height="5" Margin="0,14,0,16"
                                          Maximum="100" Value="0" Foreground="{StaticResource BrandYellow}"
                                          Background="#ECEDE8" BorderThickness="0" />

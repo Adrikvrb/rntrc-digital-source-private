@@ -13,14 +13,22 @@ namespace RNTRCDigital;
 
 public partial class RntrcPortalWindow : Window
 {
+    private enum FleetContextOutcome
+    {
+        Ready,
+        RetryableFailure,
+        DefinitiveFailure
+    }
+
     private const string PortalUrl = "https://rntrcdigital.antt.gov.br/";
     private const string CoopertralCnpjDigits = "86442720000122";
     private const string CoopertralRntrcNumber = "000426884";
     private const int StandardPortalPollAttempts = 120;
     private const int StandardPortalPollDelayMs = 500;
-    private const int StandardActionAttempts = 5;
+    private const int StandardActionAttempts = 6;
     private const int AlterationOrderLookupChecks = 12;
-    private const int MaximumVehicleProcessingAttempts = 3;
+    private const int MaximumVehicleProcessingAttempts = 4;
+    private const int MaximumWorkflowPathAttempts = 3;
     private const int VehicleFormClosePollAttempts = 30;
     private const int TransferVerificationPollAttempts = 240;
     private const int VehicleCommitPollAttempts = 240;
@@ -70,6 +78,7 @@ public partial class RntrcPortalWindow : Window
     private readonly SemaphoreSlim _automationGate = new(1, 1);
     private readonly SemaphoreSlim _failureCaptureGate = new(1, 1);
     private readonly SemaphoreSlim _browserInitializationGate = new(1, 1);
+    private readonly CancellationTokenSource _userInterruptionCancellation = new();
     private int _currentIndex;
     private bool _browserReady;
     private bool _browserEventsAttached;
@@ -149,6 +158,7 @@ public partial class RntrcPortalWindow : Window
     public bool CanManageCooperados => AuthenticatedSessionDetected && (IsAdministratorSession || IsCertificateSession);
     public string AuthenticatedGovUserName { get; private set; } = string.Empty;
     public bool AuthenticationRequired { get; private set; }
+    public bool UserInterruptionRequested { get; private set; }
     public bool OpenOrderCancelled { get; private set; }
     public bool NoOpenOrderFound { get; private set; }
     public bool OpenOrderOwnedByAnotherUser { get; private set; }
@@ -333,9 +343,59 @@ public partial class RntrcPortalWindow : Window
         ReleaseBrowserResources();
     }
 
+    public void RequestUserInterruption()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(RequestUserInterruption);
+            return;
+        }
+
+        if (UserInterruptionRequested)
+        {
+            return;
+        }
+
+        UserInterruptionRequested = true;
+        _automationPausedState = true;
+        _userInterruptionCancellation.Cancel();
+        _termsAcceptanceCompletion?.TrySetResult(false);
+        ReportStatus(_emailDispatchInProgress
+                ? "Interrupção solicitada. O provedor de e-mail já recebeu a etapa de envio; aguardando sua confirmação antes de encerrar."
+                : "Interrupção solicitada pelo usuário. Encerrando esta automação em segurança.",
+            OperationStatus.Information);
+        try
+        {
+            PortalWebView.CoreWebView2?.Stop();
+        }
+        catch
+        {
+            // O navegador pode já estar encerrando por causa da própria solicitação.
+        }
+
+        _ = CloseAfterUserInterruptionAsync();
+    }
+
+    private async Task CloseAfterUserInterruptionAsync()
+    {
+        // Não encerra o objeto COM no meio de uma entrega já iniciada. Nessa
+        // situação, aguarda a confirmação para não criar um envio duplicado ou
+        // incerto e só então prossegue para o cancelamento do pedido.
+        for (var attempt = 0; attempt < 240 && _emailDispatchInProgress; attempt++)
+        {
+            await Task.Delay(500);
+        }
+
+        if (IsLoaded)
+        {
+            Close();
+        }
+    }
+
     private void ReleaseBrowserResources()
     {
         _browserReady = false;
+        _userInterruptionCancellation.Cancel();
 
         foreach (var operation in _trackedDownloads.Keys.ToArray())
         {
@@ -454,16 +514,20 @@ public partial class RntrcPortalWindow : Window
 
         var host = PortalWebView.Source?.Host ?? string.Empty;
         var isRntrcPortal = host.Contains("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase);
+        var requiresPreAuthenticatedSession =
+            _mappingMode || _cancelOpenOrderMode || _extractOnlyMode || _cooperadoCatalogMode ||
+            _cooperadoRequests.Count > 0 || _vehicles.Count > 0;
         var recoverablePortalInterruption = !e.IsSuccess && isRntrcPortal &&
             e.WebErrorStatus is CoreWebView2WebErrorStatus.OperationCanceled or
                 CoreWebView2WebErrorStatus.ConnectionAborted &&
             await HasUsablePortalDocumentAsync();
         var http503Detected = e.HttpStatusCode == 503 ||
             (e.IsSuccess && await IsPortalUnavailablePageAsync());
-        if (_keepAliveAfterLogin && !_authenticationCompletedRaised &&
+        if (!_mappingMode &&
+            (_keepAliveAfterLogin && !_authenticationCompletedRaised || requiresPreAuthenticatedSession) &&
             ((!e.IsSuccess && !recoverablePortalInterruption) || http503Detected))
         {
-            await RecoverInitialPortalAvailabilityAsync(http503Detected);
+            await RecoverPortalAvailabilityAsync(http503Detected);
             return;
         }
 
@@ -479,9 +543,6 @@ public partial class RntrcPortalWindow : Window
 
         _portalAvailabilityRetryCount = 0;
 
-        var requiresPreAuthenticatedSession =
-            _mappingMode || _cancelOpenOrderMode || _extractOnlyMode || _cooperadoCatalogMode ||
-            _cooperadoRequests.Count > 0 || _vehicles.Count > 0;
         if (requiresPreAuthenticatedSession && !isRntrcPortal && IsGovAuthenticationHost(host))
         {
             await Task.Delay(2500);
@@ -627,7 +688,7 @@ public partial class RntrcPortalWindow : Window
         }
     }
 
-    private async Task RecoverInitialPortalAvailabilityAsync(bool http503Detected)
+    private async Task RecoverPortalAvailabilityAsync(bool http503Detected)
     {
         if (_portalAvailabilityRecoveryRunning)
         {
@@ -642,6 +703,10 @@ public partial class RntrcPortalWindow : Window
                     : "O portal permaneceu sem responder após 3 tentativas. Verifique a conexão deste computador e use Atualizar para iniciar uma nova tentativa.",
                 OperationStatus.Error,
                 addToHistory: true);
+            if (!_keepAliveAfterLogin || _authenticationCompletedRaised)
+            {
+                _automationPaused = true;
+            }
             return;
         }
 
@@ -664,8 +729,9 @@ public partial class RntrcPortalWindow : Window
 
             PortalWebView.CoreWebView2.Stop();
             var environment = await RntrcBrowserSession.GetEnvironmentAsync();
+            var recoveryUrl = GetPortalRecoveryUrl();
             var request = environment.CreateWebResourceRequest(
-                PortalUrl,
+                recoveryUrl,
                 "GET",
                 null,
                 "Cache-Control: no-cache\r\nPragma: no-cache");
@@ -682,6 +748,25 @@ public partial class RntrcPortalWindow : Window
         {
             _portalAvailabilityRecoveryRunning = false;
         }
+    }
+
+    private string GetPortalRecoveryUrl()
+    {
+        var source = PortalWebView.Source;
+        if (source is not null &&
+            source.Host.Equals("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase) &&
+            !source.AbsolutePath.Equals("/PdfViewer", StringComparison.OrdinalIgnoreCase))
+        {
+            return source.GetLeftPart(UriPartial.Path) + source.Query;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activeVehicleOrderUrl) &&
+            (_automaticBatchStarted || _batchItemsCompleted || _finalizationTriggered))
+        {
+            return _activeVehicleOrderUrl;
+        }
+
+        return PortalUrl;
     }
 
     private async void CoreWebView2_DOMContentLoaded(object? sender, CoreWebView2DOMContentLoadedEventArgs e)
@@ -3715,10 +3800,68 @@ public partial class RntrcPortalWindow : Window
 
     private async Task<bool> EnsureCoopertralFleetContextAsync()
     {
+        for (var pathAttempt = 1; pathAttempt <= MaximumWorkflowPathAttempts; pathAttempt++)
+        {
+            var outcome = await TryEnsureCoopertralFleetContextAsync(
+                finalAttempt: pathAttempt == MaximumWorkflowPathAttempts);
+            if (outcome == FleetContextOutcome.Ready)
+            {
+                return true;
+            }
+
+            if (outcome == FleetContextOutcome.DefinitiveFailure)
+            {
+                return false;
+            }
+
+            if (pathAttempt >= MaximumWorkflowPathAttempts)
+            {
+                _automationPaused = true;
+                ReportStatus(
+                    $"A ANTT não permitiu concluir o caminho após {MaximumWorkflowPathAttempts} execuções completas.",
+                    OperationStatus.Error,
+                    addToHistory: true);
+                PrepareButton.IsEnabled = true;
+                PrepareButton.Content = "Tentar novamente nesta tela";
+                return false;
+            }
+
+            ReportStatus(
+                $"A ANTT não concluiu o caminho até Criar Pedido. Reiniciando a navegação completa " +
+                $"({pathAttempt + 1}/{MaximumWorkflowPathAttempts}).",
+                OperationStatus.Information);
+            await RecoverFleetContextPathAsync();
+        }
+
+        return false;
+    }
+
+    private async Task RecoverFleetContextPathAsync()
+    {
+        if (PortalWebView.CoreWebView2 is null)
+        {
+            return;
+        }
+
+        try
+        {
+            PortalWebView.CoreWebView2.Stop();
+            PortalWebView.CoreWebView2.Navigate(PortalUrl);
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            await WaitForPortalIdleAsync(40);
+        }
+        catch
+        {
+            // A próxima passagem refaz toda a leitura da página e da rota atual.
+        }
+    }
+
+    private async Task<FleetContextOutcome> TryEnsureCoopertralFleetContextAsync(bool finalAttempt)
+    {
         var source = PortalWebView.Source;
         if (source is null || !source.Host.Contains("rntrcdigital.antt.gov.br", StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            return FleetContextOutcome.RetryableFailure;
         }
 
         var cnpj = JsonSerializer.Serialize(CoopertralCnpjDigits);
@@ -3728,7 +3871,7 @@ public partial class RntrcPortalWindow : Window
         {
             if (_existingOrderFinalErrorHandled || ExistingAlterationOrderDetected)
             {
-                return false;
+                return FleetContextOutcome.DefinitiveFailure;
             }
 
             if (_existingOrderRetryRequested)
@@ -3887,7 +4030,7 @@ public partial class RntrcPortalWindow : Window
                         _vehicles);
                 }
                 ReportStatus("Pedido da Coopertral aberto. Iniciando o processamento automático das placas.");
-                return true;
+                return FleetContextOutcome.Ready;
             }
 
             if (result == "cnpj_selected")
@@ -3921,19 +4064,25 @@ public partial class RntrcPortalWindow : Window
                     "O CNPJ 86.442.720/0001-22 não apareceu na lista autorizada desta conta gov.br.",
                     OperationStatus.Error,
                     addToHistory: true);
-                return false;
+                return FleetContextOutcome.DefinitiveFailure;
             }
 
             if (result == "create_order_visible" &&
                 createOrderAttempts >= StandardActionAttempts &&
                 DateTime.UtcNow - lastCreateOrderClickUtc >= StandardActionRetryInterval)
             {
-                _automationPaused = true;
-                ReportStatus(
-                    $"A ANTT não abriu o pedido após {StandardActionAttempts} tentativas no botão Criar Pedido.",
-                    OperationStatus.Error,
-                    addToHistory: true);
-                return false;
+                if (finalAttempt)
+                {
+                    _automationPaused = true;
+                    ReportStatus(
+                        $"A ANTT não abriu o pedido após {StandardActionAttempts} tentativas no botão Criar Pedido " +
+                        $"e {MaximumWorkflowPathAttempts} execuções completas do caminho.",
+                        OperationStatus.Error,
+                        addToHistory: true);
+                    return FleetContextOutcome.DefinitiveFailure;
+                }
+
+                return FleetContextOutcome.RetryableFailure;
             }
 
             await Task.Delay(StandardPortalPollDelayMs);
@@ -3941,24 +4090,30 @@ public partial class RntrcPortalWindow : Window
 
         if (_existingOrderFinalErrorHandled)
         {
-            return false;
+            return FleetContextOutcome.DefinitiveFailure;
         }
 
         if (_existingOrderErrorCount > 0)
         {
             await FinalizeExistingFleetOrderErrorAsync(
                 _lastExistingOrderMessage ?? "A ANTT continuou indicando que existe um pedido de Gerenciamento de Frota em andamento.");
-            return false;
+            return FleetContextOutcome.DefinitiveFailure;
+        }
+
+        if (!finalAttempt)
+        {
+            return FleetContextOutcome.RetryableFailure;
         }
 
         _automationPaused = true;
         ReportStatus(
-            "A ANTT não concluiu o caminho Transportador › Gerenciamento de Frota › Criar Pedido no tempo esperado.",
+            $"A ANTT não concluiu o caminho Transportador › Gerenciamento de Frota › Criar Pedido " +
+            $"após {MaximumWorkflowPathAttempts} execuções completas.",
             OperationStatus.Error,
             addToHistory: true);
         PrepareButton.IsEnabled = true;
         PrepareButton.Content = "Tentar novamente nesta tela";
-        return false;
+        return FleetContextOutcome.DefinitiveFailure;
     }
 
     private async Task ProcessAutomaticBatchAsync()
@@ -5619,10 +5774,16 @@ public partial class RntrcPortalWindow : Window
             // O mapeamento confirma que /PdfViewer nasce logo depois do clique. A
             // geração do PDF é assíncrona; aguardar evita consultar o endpoint
             // autenticado enquanto ele ainda responde HTTP 500.
-            await Task.Delay(TimeSpan.FromSeconds(2));
+            await Task.Delay(
+                TimeSpan.FromSeconds(2),
+                _userInterruptionCancellation.Token);
 
             if (!await DownloadExtractFromViewerAsync(viewerUri))
             {
+                if (UserInterruptionRequested)
+                {
+                    return;
+                }
                 _extractDownloadRequested = false;
                 _automationPaused = true;
                 ReportStatus(
@@ -5630,6 +5791,10 @@ public partial class RntrcPortalWindow : Window
                     OperationStatus.Error,
                     addToHistory: true);
             }
+        }
+        catch (OperationCanceledException) when (UserInterruptionRequested)
+        {
+            // Interrupção solicitada: não transforma o cancelamento em erro de PDF.
         }
         catch (Exception ex)
         {
@@ -5648,7 +5813,8 @@ public partial class RntrcPortalWindow : Window
         Uri viewerUri,
         bool pauseAutomationOnFailure = true)
     {
-        if (_directExtractDownloadInProgress ||
+        if (UserInterruptionRequested ||
+            _directExtractDownloadInProgress ||
             PortalWebView.CoreWebView2 is null ||
             !TryGetDirectExtractUri(viewerUri, out var directExtractUri))
         {
@@ -5699,7 +5865,8 @@ public partial class RntrcPortalWindow : Window
 
                     using var response = await client.SendAsync(
                         request,
-                        HttpCompletionOption.ResponseHeadersRead);
+                        HttpCompletionOption.ResponseHeadersRead,
+                        _userInterruptionCancellation.Token);
                     response.EnsureSuccessStatusCode();
                     var pdfBytes = await response.Content.ReadAsByteArrayAsync();
                     if (pdfBytes.Length < 5 ||
@@ -5724,7 +5891,13 @@ public partial class RntrcPortalWindow : Window
                     ReportStatus(
                         $"O download foi interrompido ou demorou demais. Nova tentativa {attempt + 1} de {downloadAttempts}.",
                         OperationStatus.Information);
-                    await Task.Delay(1500 * attempt);
+                    await Task.Delay(
+                        1500 * attempt,
+                        _userInterruptionCancellation.Token);
+                }
+                catch (OperationCanceledException) when (UserInterruptionRequested)
+                {
+                    return false;
                 }
                 catch (Exception ex)
                 {
@@ -5733,7 +5906,7 @@ public partial class RntrcPortalWindow : Window
                 }
             }
 
-            if (pauseAutomationOnFailure)
+            if (pauseAutomationOnFailure && !UserInterruptionRequested)
             {
                 var failureMessage =
                     "Falha ao baixar o extrato da ANTT: " +
@@ -5929,6 +6102,22 @@ public partial class RntrcPortalWindow : Window
 
         Dispatcher.BeginInvoke(new Action(async () =>
         {
+            if (UserInterruptionRequested)
+            {
+                try
+                {
+                    if (File.Exists(downloadPath))
+                    {
+                        File.Delete(downloadPath);
+                    }
+                }
+                catch
+                {
+                    // A limpeza local será repetida pelo fluxo normal do aplicativo.
+                }
+                return;
+            }
+
             if (operation.State == CoreWebView2DownloadState.Interrupted)
             {
                 _extractDownloadRequested = false;
@@ -5959,7 +6148,16 @@ public partial class RntrcPortalWindow : Window
 
     private async Task RetryExtractAfterInterruptedDownloadAsync()
     {
-        await Task.Delay(StandardActionRetryInterval);
+        try
+        {
+            await Task.Delay(
+                StandardActionRetryInterval,
+                _userInterruptionCancellation.Token);
+        }
+        catch (OperationCanceledException) when (UserInterruptionRequested)
+        {
+            return;
+        }
         await TryRequestExtractDownloadAsync();
     }
 
@@ -5968,7 +6166,7 @@ public partial class RntrcPortalWindow : Window
 
     private async Task<bool> SendEmailWithoutPdfAsync(string failureReason)
     {
-        if (_emailSentForBatch || _emailDispatchInProgress)
+        if (UserInterruptionRequested || _emailSentForBatch || _emailDispatchInProgress)
         {
             return false;
         }
@@ -5982,7 +6180,7 @@ public partial class RntrcPortalWindow : Window
 
     private async Task SendEmailAsync(string? downloadPath, string? attachmentWarning)
     {
-        if (_emailSentForBatch || _emailDispatchInProgress) return;
+        if (UserInterruptionRequested || _emailSentForBatch || _emailDispatchInProgress) return;
         var sendWithoutAttachment =
             !string.IsNullOrWhiteSpace(attachmentWarning) ||
             string.IsNullOrWhiteSpace(downloadPath) ||
@@ -6074,9 +6272,12 @@ public partial class RntrcPortalWindow : Window
                     await SaveUnexpectedFleetMovementHistoryAsync(preparation.Result);
             }
 
+            _userInterruptionCancellation.Token.ThrowIfCancellationRequested();
+
             var deliveryService = new EmailDeliveryService();
             var result = await deliveryService.SendAsync(PendingEmail);
-            if (!result.Sent && !result.AcceptanceUncertain &&
+            if (!UserInterruptionRequested &&
+                !result.Sent && !result.AcceptanceUncertain &&
                 result.FailureKind is OutlookFailureKind.MissingPdf or OutlookFailureKind.InvalidPdf)
             {
                 sendWithoutAttachment = true;
@@ -6101,7 +6302,8 @@ public partial class RntrcPortalWindow : Window
             if (!string.IsNullOrWhiteSpace(fleetMovementHistoryMessage))
                 message += " " + fleetMovementHistoryMessage;
             // Nunca recorrer a outro provedor quando o Outlook pode ter aceitado o envio.
-            if (!EmailSent && !result.AcceptanceUncertain && _allowGmailBrowserFallback &&
+            if (!UserInterruptionRequested &&
+                !EmailSent && !result.AcceptanceUncertain && _allowGmailBrowserFallback &&
                 result.FailureKind is OutlookFailureKind.NotInstalled or OutlookFailureKind.NoProfile or OutlookFailureKind.Temporary)
             {
                 var credentials = _gmailSettingsService.TryLoad();
@@ -6190,6 +6392,16 @@ public partial class RntrcPortalWindow : Window
                     EmailSent && ExtractAttachedToEmail ? OperationStatus.Success : OperationStatus.Error, detail,
                     GovUserName: _requestingGovUserName));
         }
+        catch (OperationCanceledException) when (UserInterruptionRequested)
+        {
+            EmailFailureMessage = "Envio interrompido pelo usuário antes da entrega ao provedor de e-mail.";
+            if (PendingEmail is not null && !EmailSent)
+            {
+                PendingEmail.LastError = EmailFailureMessage;
+                try { new EmailDeliveryStore().Save(PendingEmail); }
+                catch { /* A pendência já havia sido salva antes da tentativa. */ }
+            }
+        }
         catch (Exception ex)
         {
             EmailFailureMessage = SafeError.Message(ex);
@@ -6205,7 +6417,10 @@ public partial class RntrcPortalWindow : Window
                 historyPlateOverride: "E-mail " + PendingEmail.Id, historyOperationLabelOverride: "Envio de extrato");
         }
         finally { _emailDispatchInProgress = false; }
-        Close();
+        if (!UserInterruptionRequested || !_emailDispatchInProgress)
+        {
+            Close();
+        }
     }
 
     private string GetMissingPdfEmailWarning() =>

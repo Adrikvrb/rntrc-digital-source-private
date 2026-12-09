@@ -1,3 +1,4 @@
+using System.Net.Http;
 using RNTRCDigital.Models;
 
 namespace RNTRCDigital.Services;
@@ -44,7 +45,8 @@ public sealed class CooperadoWorkflowService(
     private readonly Func<Task> _pause = pause ?? (() => Task.Delay(500));
     private int _pagesChecked;
     private const int MaximumPages = 1000;
-    private const int MaximumProcessingAttempts = 3;
+    private const int MaximumProcessingAttempts = 4;
+    private const int MaximumConsecutiveReadFailures = 4;
     private string _stage = "abertura";
     private bool _orderCreated;
     private IReadOnlyList<CooperadoCatalogEntry> _lastCompleteSnapshot = [];
@@ -680,9 +682,34 @@ public sealed class CooperadoWorkflowService(
         Func<CooperadoPageState, bool>? condition = null, int maxAttempts = 120)
     {
         CooperadoPageState? stable = null;
+        var consecutiveReadFailures = 0;
         for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
-            var value = await ReadAsync(action);
+            CooperadoPageState value;
+            try
+            {
+                value = await ReadAsync(action);
+                consecutiveReadFailures = 0;
+            }
+            catch (Exception ex) when (IsTransientPortalReadFailure(ex))
+            {
+                consecutiveReadFailures++;
+                stable = null;
+                if (consecutiveReadFailures >= MaximumConsecutiveReadFailures)
+                {
+                    throw new TimeoutException(
+                        $"A comunicação com a ANTT falhou {MaximumConsecutiveReadFailures} vezes seguidas " +
+                        $"durante a etapa {action}.",
+                        ex);
+                }
+
+                report(
+                    $"A ANTT não respondeu durante a etapa {action}. Nova tentativa " +
+                    $"{consecutiveReadFailures + 1}/{MaximumConsecutiveReadFailures}.");
+                await _pause();
+                continue;
+            }
+
             if (value.State == expected && (condition?.Invoke(value) ?? true))
             {
                 if (stable is not null && SameStableState(stable, value)) return value;
@@ -692,6 +719,31 @@ public sealed class CooperadoWorkflowService(
             await _pause();
         }
         throw new TimeoutException("A ANTT não confirmou a etapa " + action + " no tempo esperado.");
+    }
+
+    private static bool IsTransientPortalReadFailure(Exception exception)
+    {
+        if (exception is TimeoutException or OperationCanceledException or HttpRequestException)
+        {
+            return true;
+        }
+
+        if (exception is UnauthorizedAccessException or CooperadoBusinessException)
+        {
+            return false;
+        }
+
+        var message = string.Concat((exception.Message ?? string.Empty)
+                .Normalize(System.Text.NormalizationForm.FormD)
+                .Where(character => char.IsLetterOrDigit(character) || char.IsWhiteSpace(character)))
+            .ToUpperInvariant();
+        return message.Contains("WEBVIEW", StringComparison.Ordinal) ||
+            message.Contains("NAVEGAC", StringComparison.Ordinal) ||
+            message.Contains("CONEX", StringComparison.Ordinal) ||
+            message.Contains("NETWORK", StringComparison.Ordinal) ||
+            message.Contains("CARREG", StringComparison.Ordinal) ||
+            message.Contains("TEMPORAR", StringComparison.Ordinal) ||
+            message.Contains("DOCUMENTO", StringComparison.Ordinal);
     }
 
     private static bool SameStableState(CooperadoPageState first, CooperadoPageState second) =>
