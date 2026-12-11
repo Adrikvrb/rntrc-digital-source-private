@@ -1,0 +1,188 @@
+<UserControl x:Class="RNTRCDigital.OrderPerformanceView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="Transparent">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="14" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="14" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Border Style="{StaticResource CardStyle}" Padding="20,17">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock FontSize="18" FontWeight="Bold" Text="Desempenho dos pedidos" />
+                    <TextBlock Margin="0,5,20,0" FontSize="11" Foreground="{StaticResource MutedText}"
+                               TextWrapping="Wrap"
+                               Text="Medições compartilhadas de abertura e conclusão das automações. Área exclusiva do administrador." />
+                    <TextBlock x:Name="LastRefreshText" Margin="0,7,0,0" FontSize="10"
+                               Foreground="{StaticResource MutedText}" Text="Aguardando atualização" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                    <StackPanel Margin="0,0,10,0">
+                        <TextBlock Margin="1,0,0,4" FontSize="9" FontWeight="Bold"
+                                   Foreground="{StaticResource MutedText}" Text="DE" />
+                        <DatePicker x:Name="StartDatePicker" Width="125" Height="36" Padding="7,3"
+                                    SelectedDateFormat="Short" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,0">
+                        <TextBlock Margin="1,0,0,4" FontSize="9" FontWeight="Bold"
+                                   Foreground="{StaticResource MutedText}" Text="ATÉ" />
+                        <DatePicker x:Name="EndDatePicker" Width="125" Height="36" Padding="7,3"
+                                    SelectedDateFormat="Short" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,0">
+                        <TextBlock Margin="1,0,0,4" FontSize="9" FontWeight="Bold"
+                                   Foreground="{StaticResource MutedText}" Text="TIPO DE PEDIDO" />
+                        <ComboBox x:Name="CategoryFilter" Width="200" Height="36" Padding="8,3"
+                                  SelectionChanged="CategoryFilter_SelectionChanged" />
+                    </StackPanel>
+                    <Button x:Name="RefreshButton" Margin="0,17,0,0" MinWidth="112"
+                            Style="{StaticResource CompactActionButtonStyle}" Click="RefreshButton_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Margin="0,0,7,0" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE72C;" />
+                            <TextBlock FontSize="10" FontWeight="Bold" Text="ATUALIZAR" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <UniformGrid Grid.Row="2" Columns="5">
+            <Border Margin="0,0,7,0" Style="{StaticResource CardStyle}" Padding="16,13">
+                <StackPanel>
+                    <TextBlock FontSize="9" FontWeight="Bold" Foreground="{StaticResource MutedText}" Text="CONCLUÍDOS" />
+                    <TextBlock x:Name="CompletedCountText" Margin="0,5,0,0" FontSize="22" FontWeight="Bold" Text="0" />
+                </StackPanel>
+            </Border>
+            <Border Margin="7,0" Style="{StaticResource CardStyle}" Padding="16,13">
+                <StackPanel>
+                    <TextBlock FontSize="9" FontWeight="Bold" Foreground="{StaticResource MutedText}" Text="EM ABERTO" />
+                    <TextBlock x:Name="OpenCountText" Margin="0,5,0,0" FontSize="22" FontWeight="Bold" Text="0" />
+                </StackPanel>
+            </Border>
+            <Border Margin="7,0" Style="{StaticResource CardStyle}" Padding="16,13">
+                <StackPanel>
+                    <TextBlock FontSize="9" FontWeight="Bold" Foreground="{StaticResource MutedText}" Text="TEMPO MÉDIO" />
+                    <TextBlock x:Name="AverageDurationText" Margin="0,5,0,0" FontSize="18" FontWeight="Bold" Text="—" />
+                </StackPanel>
+            </Border>
+            <Border Margin="7,0" Style="{StaticResource CardStyle}" Padding="16,13">
+                <StackPanel>
+                    <TextBlock FontSize="9" FontWeight="Bold" Foreground="{StaticResource MutedText}" Text="MAIS RÁPIDO" />
+                    <TextBlock x:Name="FastestDurationText" Margin="0,5,0,0" FontSize="18" FontWeight="Bold" Text="—" />
+                </StackPanel>
+            </Border>
+            <Border Margin="7,0,0,0" Style="{StaticResource CardStyle}" Padding="16,13">
+                <StackPanel>
+                    <TextBlock FontSize="9" FontWeight="Bold" Foreground="{StaticResource MutedText}" Text="MAIS DEMORADO" />
+                    <TextBlock x:Name="SlowestDurationText" Margin="0,5,0,0" FontSize="18" FontWeight="Bold" Text="—" />
+                </StackPanel>
+            </Border>
+        </UniformGrid>
+
+        <Border Grid.Row="4" Style="{StaticResource CardStyle}" Padding="18,15">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock FontSize="14" FontWeight="Bold" Text="Execuções registradas" />
+                    <TextBlock x:Name="ResultCountText" Grid.Column="1" Margin="0,0,12,0"
+                               VerticalAlignment="Center" FontSize="10"
+                               Foreground="{StaticResource MutedText}" Text="0 medições" />
+                    <Button x:Name="ExportButton" Grid.Column="2" MinWidth="126" Height="32"
+                            IsEnabled="False" Style="{StaticResource CompactActionButtonStyle}"
+                            Click="ExportButton_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Margin="0,0,7,0" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE159;" />
+                            <TextBlock FontSize="10" FontWeight="Bold" Text="EXPORTAR CSV" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+                <Grid Grid.Row="1">
+                    <TextBlock x:Name="EmptyMessage" HorizontalAlignment="Center" VerticalAlignment="Center"
+                               TextAlignment="Center" FontSize="12" Foreground="{StaticResource MutedText}"
+                               Text="Nenhuma medição encontrada no período." />
+                    <ListBox x:Name="PerformanceList" HorizontalContentAlignment="Stretch"
+                             Background="Transparent" BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                <Setter Property="Padding" Value="0" />
+                                <Setter Property="Margin" Value="0,0,0,7" />
+                                <Setter Property="Background" Value="Transparent" />
+                                <Setter Property="BorderThickness" Value="0" />
+                                <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border Padding="13,11" Background="White" BorderBrush="{StaticResource LineBrush}"
+                                        BorderThickness="1" CornerRadius="9">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel>
+                                            <TextBlock FontSize="13" FontWeight="Bold" Text="{Binding Category}" />
+                                            <TextBlock Margin="0,3,0,0" FontSize="10" Foreground="{StaticResource MutedText}">
+                                                <Run Text="Início: " /><Run Text="{Binding StartedAtLabel, Mode=OneWay}" />
+                                                <Run Text="  •  Fim: " /><Run Text="{Binding FinishedAtLabel, Mode=OneWay}" />
+                                            </TextBlock>
+                                            <TextBlock Margin="0,3,0,0" FontSize="10" Foreground="{StaticResource MutedText}">
+                                                <Run Text="{Binding ItemCountLabel, Mode=OneWay}" /><Run Text="  •  " />
+                                                <Run Text="{Binding OriginLabel, Mode=OneWay}" /><Run Text="  •  Medição " />
+                                                <Run Text="{Binding MeasurementId, Mode=OneWay}" />
+                                            </TextBlock>
+                                            <TextBlock Margin="0,7,0,0" FontSize="10" TextWrapping="Wrap"
+                                                       Text="{Binding ResultSummary}" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1" Margin="16,0,0,0" HorizontalAlignment="Right">
+                                            <Border HorizontalAlignment="Right" Padding="9,4" CornerRadius="9">
+                                                <Border.Style>
+                                                    <Style TargetType="Border">
+                                                        <Setter Property="Background" Value="#ECEDE8" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding StatusLabel}" Value="CONCLUÍDO">
+                                                                <Setter Property="Background" Value="#E8F4ED" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding StatusLabel}" Value="COM ERRO">
+                                                                <Setter Property="Background" Value="#FBE8E7" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding StatusLabel}" Value="EM ABERTO">
+                                                                <Setter Property="Background" Value="#FFF9C7" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                                <TextBlock FontSize="9" FontWeight="Bold" Text="{Binding StatusLabel}" />
+                                            </Border>
+                                            <TextBlock Margin="0,8,0,0" HorizontalAlignment="Right" FontSize="16"
+                                                       FontWeight="Bold" Text="{Binding DurationLabel}" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

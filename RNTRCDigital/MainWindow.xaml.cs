@@ -80,6 +80,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _accessValidationReportService = new AccessValidationReportService(_historyStorageService);
+        OrderPerformancePanel.Configure(_historyStorageService);
         _historyStorageService.StorageRecoveryIncidentReported += HistoryStorageService_StorageRecoveryIncidentReported;
         CooperadoPanel.Configure(_historyStorageService, CooperadoCatalogStorageService, () => CanManageCooperados,
             CooperadoViewMode.Operations);
@@ -677,6 +678,9 @@ public partial class MainWindow : Window
         WorkflowPercentText.Text = "40%";
         WorkflowProgressBar.Value = 40;
         WorkflowStatusText.Text = "Sessão gov.br reutilizada; iniciando o pedido";
+        var performanceMeasurement = BeginVehicleOrderPerformanceMeasurement(vehicles);
+        RntrcPortalWindow? measuredPortalWindow = null;
+        DateTime? portalExecutionFinishedAt = null;
 
         try
         {
@@ -692,12 +696,14 @@ public partial class MainWindow : Window
                 {
                     Owner = this
                 };
+                measuredPortalWindow = portalWindow;
                 portalWindow.ActivityLogged += PortalWindow_ActivityLogged;
                 portalWindow.ProcessingStatusChanged += PortalWindow_ProcessingStatusChanged;
                 SetActiveOperationPortalWindow(portalWindow);
                 try
                 {
                     await ShowPortalWindowUntilClosedAsync(portalWindow);
+                    portalExecutionFinishedAt = DateTime.Now;
                 }
                 finally
                 {
@@ -832,14 +838,28 @@ public partial class MainWindow : Window
                     string.Join("\n", rejectedVehicles.Select(result =>
                         $"• {result.Vehicle.Plate} — RENAVAM {result.Vehicle.Renavam}: " +
                         (string.IsNullOrWhiteSpace(result.ErrorMessage)
-                            ? "A ANTT não informou o motivo." : result.ErrorMessage))) +
+                            ? "O processamento terminou sem uma confirmação individual registrada."
+                            : result.ErrorMessage))) +
                     "\n\nOs motivos também constam no histórico e no e-mail de resultado.",
                     "Placa não incluída/excluída", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
         finally
         {
+            var wasInterrupted = _operationInterruptionRequested ||
+                measuredPortalWindow?.UserInterruptionRequested == true;
             await CompleteRequestedInterruptionAsync();
+            var performanceResult = DescribeVehicleOrderPerformanceResult(
+                measuredPortalWindow,
+                wasInterrupted);
+            var performanceSucceeded = !wasInterrupted &&
+                measuredPortalWindow?.OrderFinalizationConfirmed == true &&
+                measuredPortalWindow.FinalVehicleResults.All(result => result.Succeeded);
+            _ = CompleteOrderPerformanceMeasurementAsync(
+                performanceMeasurement,
+                performanceSucceeded,
+                performanceResult,
+                wasInterrupted ? null : portalExecutionFinishedAt);
             _isRunning = false;
             ExecuteButtonIcon.Text = "\uE8FB";
             UpdateFormState();
@@ -2163,6 +2183,8 @@ public partial class MainWindow : Window
 
     private void SetMainSectionHeading(string title, string description)
     {
+        OrderPerformancePanel.Visibility = Visibility.Collapsed;
+        OrderPerformanceNavButton.Style = (Style)FindResource("NavButtonStyle");
         MainSectionTitleText.Text = title;
         MainSectionDescriptionText.Text = description;
     }
@@ -2402,6 +2424,40 @@ public partial class MainWindow : Window
         DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
         AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
         await VehicleAnalysisPanel.RefreshAnalysisAsync();
+    }
+
+    private async void OrderPerformanceNavButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_govSessionAuthenticated || !_isAdministrator)
+        {
+            return;
+        }
+
+        SetMainSectionHeading("Desempenho dos pedidos",
+            "Compare os tempos das automações e identifique execuções lentas ou incompletas.");
+        HistoryMenuPopup.IsOpen = false;
+        QuickCatalogMenuPopup.IsOpen = false;
+        CooperadoPanel.Visibility = Visibility.Collapsed;
+        CooperadoHistoryPanel.Visibility = Visibility.Collapsed;
+        QuickCooperadoCatalogPanel.Visibility = Visibility.Collapsed;
+        OperationView.Visibility = Visibility.Collapsed;
+        HistoryView.Visibility = Visibility.Collapsed;
+        QuickVehicleCatalogPanel.Visibility = Visibility.Collapsed;
+        ConnectedUsersView.Visibility = Visibility.Collapsed;
+        VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
+        DatabaseInfoView.Visibility = Visibility.Collapsed;
+        AccessValidationView.Visibility = Visibility.Collapsed;
+        OrderPerformancePanel.Visibility = Visibility.Visible;
+        OperationNavButton.Style = (Style)FindResource("NavButtonStyle");
+        CooperadoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        HistoryNavButton.Style = (Style)FindResource("NavButtonStyle");
+        QuickVehicleCatalogNavButton.Style = (Style)FindResource("NavButtonStyle");
+        ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
+        VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
+        DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
+        AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
+        OrderPerformanceNavButton.Style = (Style)FindResource("NavButtonActiveStyle");
+        await OrderPerformancePanel.RefreshAsync();
     }
 
     private async void AccessValidationNavButton_Click(object sender, RoutedEventArgs e)
@@ -3007,6 +3063,7 @@ public partial class MainWindow : Window
         GmailSettingsStatusText.Visibility = Visibility.Collapsed;
         ConnectedUsersNavButton.Visibility = Visibility.Collapsed;
         VehicleAnalysisNavButton.Visibility = Visibility.Collapsed;
+        OrderPerformanceNavButton.Visibility = Visibility.Collapsed;
         DatabaseInfoNavButton.Visibility = Visibility.Collapsed;
         DatabaseIncidentBadge.Visibility = Visibility.Collapsed;
         AccessValidationNavButton.Visibility = Visibility.Collapsed;
@@ -3024,11 +3081,13 @@ public partial class MainWindow : Window
         VehicleAnalysisPanel.ClearAnalysis();
         if (ConnectedUsersView.Visibility == Visibility.Visible ||
             VehicleAnalysisPanel.Visibility == Visibility.Visible ||
+            OrderPerformancePanel.Visibility == Visibility.Visible ||
             DatabaseInfoView.Visibility == Visibility.Visible ||
             AccessValidationView.Visibility == Visibility.Visible)
         {
             ConnectedUsersView.Visibility = Visibility.Collapsed;
             VehicleAnalysisPanel.Visibility = Visibility.Collapsed;
+            OrderPerformancePanel.Visibility = Visibility.Collapsed;
             DatabaseInfoView.Visibility = Visibility.Collapsed;
             AccessValidationView.Visibility = Visibility.Collapsed;
             CooperadoPanel.Visibility = Visibility.Collapsed;
@@ -3040,6 +3099,7 @@ public partial class MainWindow : Window
             HistoryNavButton.Style = (Style)FindResource("NavButtonStyle");
             ConnectedUsersNavButton.Style = (Style)FindResource("NavButtonStyle");
             VehicleAnalysisNavButton.Style = (Style)FindResource("NavButtonStyle");
+            OrderPerformanceNavButton.Style = (Style)FindResource("NavButtonStyle");
             DatabaseInfoNavButton.Style = (Style)FindResource("NavButtonStyle");
             AccessValidationNavButton.Style = (Style)FindResource("NavButtonStyle");
         }
@@ -3059,6 +3119,7 @@ public partial class MainWindow : Window
         GmailSettingsStatusText.Visibility = administratorVisibility;
         ConnectedUsersNavButton.Visibility = administratorVisibility;
         VehicleAnalysisNavButton.Visibility = administratorVisibility;
+        OrderPerformanceNavButton.Visibility = administratorVisibility;
         DatabaseInfoNavButton.Visibility = administratorVisibility;
         AccessValidationNavButton.Visibility = administratorVisibility;
         var cooperadoVisibility = CanManageCooperados ? Visibility.Visible : Visibility.Collapsed;
@@ -3172,7 +3233,7 @@ public partial class MainWindow : Window
             var operationResult = result.Succeeded
                 ? $"{operationLabel} confirmada no pedido finalizado da ANTT."
                 : string.IsNullOrWhiteSpace(result.ErrorMessage)
-                    ? $"{operationLabel} não concluída; a ANTT não informou o motivo."
+                    ? $"{operationLabel} não concluída; o processamento terminou sem uma confirmação individual registrada."
                     : result.ErrorMessage.Trim();
             var emailResult = emailSent && extractAttachedToEmail
                 ? $" O resultado desta placa foi enviado no extrato pelo {emailProviderName}."

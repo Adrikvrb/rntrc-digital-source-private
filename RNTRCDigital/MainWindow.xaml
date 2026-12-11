@@ -453,6 +453,15 @@
                             <TextBlock Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="Análise de veículos" />
                         </StackPanel>
                     </Button>
+                    <Button x:Name="OrderPerformanceNavButton" Visibility="Collapsed"
+                            Style="{StaticResource NavButtonStyle}" Click="OrderPerformanceNavButton_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Margin="0,0,12,0" FontFamily="Segoe MDL2 Assets" FontSize="15"
+                                       Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Text="&#xE9D9;" />
+                            <TextBlock Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                       Text="Desempenho dos pedidos" />
+                        </StackPanel>
+                    </Button>
                     <Button x:Name="DatabaseInfoNavButton" Visibility="Collapsed"
                             Style="{StaticResource NavButtonStyle}" Click="DatabaseInfoNavButton_Click">
                         <StackPanel Orientation="Horizontal">
@@ -1489,6 +1498,9 @@
 
             <local:VehicleAnalysisView x:Name="VehicleAnalysisPanel"
                                        Grid.Row="2" Visibility="Collapsed" />
+
+            <local:OrderPerformanceView x:Name="OrderPerformancePanel"
+                                        Grid.Row="2" Visibility="Collapsed" />
         </Grid>
 
         <Border x:Name="UpdateNoticeBorder"

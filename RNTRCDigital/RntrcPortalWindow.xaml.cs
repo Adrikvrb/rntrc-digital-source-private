@@ -33,12 +33,15 @@ public partial class RntrcPortalWindow : Window
     private const int TransferVerificationPollAttempts = 240;
     private const int VehicleCommitPollAttempts = 240;
     private const int VehicleCommitStablePolls = 4;
-    private const int MaximumPortalAvailabilityRetries = 3;
+    private const int MaximumPortalAvailabilityRetries = 5;
     private const int OrphanBackdropPollsBeforeRecovery = 6;
     private const string MissingFleetExtractEmailWarning =
         "O aplicativo não conseguiu obter um extrato válido da ANTT nesta tentativa. Este e-mail contém o resumo textual das alterações realizadas. " +
         "Quando um novo extrato válido for obtido, o sistema fará o comparativo com o último extrato confirmado e indicará que as diferenças podem abranger as alterações ocorridas desde essa base.";
     private static readonly TimeSpan StandardActionRetryInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan FleetMenuRetryInterval = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan FleetOrderSubmitRetryInterval = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan ExtractRequestRetryInterval = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan ExtractConsultRetryInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan EmptyOrderCancellationDelay = TimeSpan.FromSeconds(15);
     private readonly IReadOnlyList<RntrcVehicleOperation> _vehicles;
@@ -63,6 +66,7 @@ public partial class RntrcPortalWindow : Window
     private readonly HashSet<string> _handledBusinessRejections = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _latestVehicleErrorMessages = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _persistedVehicleErrorMessages = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _startedVehicleKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _completedTransfers = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _capturedFailureDiagnostics = new(StringComparer.Ordinal);
     private readonly Dictionary<CoreWebView2DownloadOperation, string> _trackedDownloads = [];
@@ -118,6 +122,7 @@ public partial class RntrcPortalWindow : Window
     private int _existingOrderErrorCount;
     private bool _existingOrderRetryRequested;
     private bool _existingOrderFinalErrorHandled;
+    private bool _fleetOrderSubmissionStarted;
     private bool _orderOwnershipMarked;
     private string? _lastExistingOrderMessage;
     private string? _activeVehicleOrderUrl;
@@ -170,6 +175,7 @@ public partial class RntrcPortalWindow : Window
     public CooperadoWorkflowResult? CooperadoResult { get; private set; }
     public CooperadoCatalogSaveResult? CooperadoCatalogSaveResult { get; private set; }
     public IReadOnlyList<RntrcVehicleEmailResult> FinalVehicleResults => BuildFinalVehicleResults();
+    public bool OrderFinalizationConfirmed => _finalizationTriggered;
 
     public event EventHandler<PortalActivity>? ActivityLogged;
     public event EventHandler<PortalActivity>? ProcessingStatusChanged;
@@ -697,13 +703,23 @@ public partial class RntrcPortalWindow : Window
 
         if (_portalAvailabilityRetryCount >= MaximumPortalAvailabilityRetries)
         {
+            var vehicleBatchCanStillRecover = _vehicles.Count > 0 &&
+                _automaticBatchStarted && !_batchItemsCompleted;
+            var failureMessage = http503Detected
+                ? $"O RNTRC permaneceu indisponível após {MaximumPortalAvailabilityRetries} tentativas. " +
+                  "O erro HTTP 503 vem do serviço ou da rota desta rede até ele."
+                : $"O portal permaneceu sem responder após {MaximumPortalAvailabilityRetries} tentativas.";
+            failureMessage += vehicleBatchCanStillRecover
+                ? " O lote continuará pela recuperação interna da página antes de decidir se precisa ser interrompido."
+                : " Verifique a conexão deste computador e use Atualizar para iniciar uma nova tentativa.";
+
             ReportStatus(
-                http503Detected
-                    ? "O RNTRC permaneceu indisponível após 3 tentativas. O erro HTTP 503 vem do serviço ou da rota desta rede até ele; limpar cookies não corrige esse erro. Use Atualizar mais tarde ou tente outra conexão."
-                    : "O portal permaneceu sem responder após 3 tentativas. Verifique a conexão deste computador e use Atualizar para iniciar uma nova tentativa.",
+                failureMessage,
                 OperationStatus.Error,
+                vehicleBatchCanStillRecover ? CurrentVehicle : null,
                 addToHistory: true);
-            if (!_keepAliveAfterLogin || _authenticationCompletedRaised)
+            if (!vehicleBatchCanStillRecover &&
+                (!_keepAliveAfterLogin || _authenticationCompletedRaised))
             {
                 _automationPaused = true;
             }
@@ -3507,9 +3523,12 @@ public partial class RntrcPortalWindow : Window
 
             _automaticBatchStarted = true;
             var cnpj = JsonSerializer.Serialize(CoopertralCnpjDigits);
-            var homeActionAttempts = 0;
+            var navigationMenuAttempts = 0;
+            var transporterMenuAttempts = 0;
+            var documentsMenuAttempts = 0;
             var consultAttempts = 0;
-            var lastHomeActionUtc = DateTime.MinValue;
+            var lastNavigationMenuClickUtc = DateTime.MinValue;
+            var lastDocumentsMenuClickUtc = DateTime.MinValue;
             var lastConsultClickUtc = DateTime.MinValue;
             var lastTransporterClickUtc = DateTime.MinValue;
 
@@ -3520,12 +3539,14 @@ public partial class RntrcPortalWindow : Window
                     return;
                 }
 
-                var allowHomeAction = homeActionAttempts < StandardActionAttempts &&
-                    DateTime.UtcNow - lastHomeActionUtc >= StandardActionRetryInterval;
+                var allowNavigationMenuClick = navigationMenuAttempts < StandardActionAttempts &&
+                    DateTime.UtcNow - lastNavigationMenuClickUtc >= FleetMenuRetryInterval;
+                var allowDocumentsMenuClick = documentsMenuAttempts < StandardActionAttempts &&
+                    DateTime.UtcNow - lastDocumentsMenuClickUtc >= FleetMenuRetryInterval;
                 var allowConsultClick = consultAttempts < StandardActionAttempts &&
                     DateTime.UtcNow - lastConsultClickUtc >= ExtractConsultRetryInterval;
-                var allowTransporterClick = homeActionAttempts < StandardActionAttempts &&
-                    DateTime.UtcNow - lastTransporterClickUtc >= TimeSpan.FromSeconds(8);
+                var allowTransporterClick = transporterMenuAttempts < StandardActionAttempts &&
+                    DateTime.UtcNow - lastTransporterClickUtc >= FleetMenuRetryInterval;
                 string? result;
                 try
                 {
@@ -3615,7 +3636,7 @@ public partial class RntrcPortalWindow : Window
                             const issueDocuments = links.find(element =>
                               textOf(element) === 'EMITIRDOCUMENTOS');
                             if (issueDocuments) {
-                              if (!{{(allowHomeAction ? "true" : "false")}}) return 'documents_visible';
+                              if (!{{(allowDocumentsMenuClick ? "true" : "false")}}) return 'documents_visible';
                               issueDocuments.click();
                               return 'documents_clicked';
                             }
@@ -3625,7 +3646,7 @@ public partial class RntrcPortalWindow : Window
                               // O primeiro clique abre um submenu de forma assíncrona. Não
                               // clique novamente em seguida, pois isso fecha o mesmo submenu.
                               if (!{{(allowTransporterClick ? "true" : "false")}}) {
-                                return 'documents_waiting';
+                                return 'transporter_visible';
                               }
                               transporter.click();
                               return 'transporter_clicked';
@@ -3635,7 +3656,7 @@ public partial class RntrcPortalWindow : Window
                               'i.fa-bars, button.navbar-toggler, [aria-label*="menu" i], [title*="menu" i]')]
                               .find(visible);
                             if (!menu) return 'waiting_home_menu';
-                            if (!{{(allowHomeAction ? "true" : "false")}}) return 'menu_visible';
+                            if (!{{(allowNavigationMenuClick ? "true" : "false")}}) return 'menu_visible';
                             menu.click();
                             return 'menu_clicked';
                           }
@@ -3650,20 +3671,23 @@ public partial class RntrcPortalWindow : Window
                     result = null;
                 }
 
-                if (result is "menu_clicked" or "transporter_clicked" or "documents_clicked")
+                if (result == "menu_clicked")
                 {
-                    homeActionAttempts++;
-                    lastHomeActionUtc = DateTime.UtcNow;
-                    if (result == "transporter_clicked")
-                    {
-                        lastTransporterClickUtc = DateTime.UtcNow;
-                    }
-                    ReportStatus(result switch
-                    {
-                        "menu_clicked" => "Menu do RNTRC aberto. Localizando Transportador.",
-                        "transporter_clicked" => "Transportador selecionado. Localizando Emitir Documentos.",
-                        _ => "Emitir Documentos selecionado. Aguardando a consulta da Coopertral."
-                    });
+                    navigationMenuAttempts++;
+                    lastNavigationMenuClickUtc = DateTime.UtcNow;
+                    ReportStatus("Menu do RNTRC aberto. Localizando Transportador.");
+                }
+                else if (result == "transporter_clicked")
+                {
+                    transporterMenuAttempts++;
+                    lastTransporterClickUtc = DateTime.UtcNow;
+                    ReportStatus("Transportador selecionado. Localizando Emitir Documentos.");
+                }
+                else if (result == "documents_clicked")
+                {
+                    documentsMenuAttempts++;
+                    lastDocumentsMenuClickUtc = DateTime.UtcNow;
+                    ReportStatus("Emitir Documentos selecionado. Aguardando a consulta da Coopertral.");
                 }
                 else if (result == "cnpj_selected")
                 {
@@ -3713,13 +3737,6 @@ public partial class RntrcPortalWindow : Window
 
                 if (result == "consult_visible" && consultAttempts >= StandardActionAttempts &&
                     DateTime.UtcNow - lastConsultClickUtc >= ExtractConsultRetryInterval)
-                {
-                    break;
-                }
-
-                if ((result is "menu_visible" or "transporter_visible" or "documents_visible") &&
-                    homeActionAttempts >= StandardActionAttempts &&
-                    DateTime.UtcNow - lastHomeActionUtc >= StandardActionRetryInterval)
                 {
                     break;
                 }
@@ -3783,9 +3800,12 @@ public partial class RntrcPortalWindow : Window
         catch (Exception ex)
         {
             _automaticBatchStarted = false;
+            var failureMessage =
+                "A automação foi pausada porque o portal mudou ou não terminou de carregar: " + ex.Message;
+            MarkVehicleBatchAbort(failureMessage, CurrentVehicle);
             _automationPaused = true;
             ReportStatus(
-                "A automação foi pausada porque o portal mudou ou não terminou de carregar: " + ex.Message,
+                failureMessage,
                 OperationStatus.Error,
                 CurrentVehicle,
                 addToHistory: true);
@@ -3867,6 +3887,9 @@ public partial class RntrcPortalWindow : Window
         var cnpj = JsonSerializer.Serialize(CoopertralCnpjDigits);
         var createOrderAttempts = 0;
         var lastCreateOrderClickUtc = DateTime.MinValue;
+        var lastTransporterMenuClickUtc = DateTime.MinValue;
+        var lastFleetMenuClickUtc = DateTime.MinValue;
+        var maximumCreateWaitReported = false;
         for (var attempt = 0; attempt < StandardPortalPollAttempts; attempt++)
         {
             if (_existingOrderFinalErrorHandled || ExistingAlterationOrderDetected)
@@ -3904,6 +3927,7 @@ public partial class RntrcPortalWindow : Window
                 }
                 if (retryResult == "retried")
                 {
+                    _fleetOrderSubmissionStarted = true;
                     PublishOrderLevelStatus(
                         "A ANTT informou que já existe um pedido em andamento. Realizando a segunda e última tentativa automaticamente.",
                         OperationStatus.Information);
@@ -3917,8 +3941,12 @@ public partial class RntrcPortalWindow : Window
             }
 
             var allowCreateOrderClick = createOrderAttempts < StandardActionAttempts &&
-                DateTime.UtcNow - lastCreateOrderClickUtc >= StandardActionRetryInterval;
-            var orderCreatedByCurrentFlow = createOrderAttempts > 0 ? "true" : "false";
+                DateTime.UtcNow - lastCreateOrderClickUtc >= FleetOrderSubmitRetryInterval;
+            var allowTransporterMenuClick =
+                DateTime.UtcNow - lastTransporterMenuClickUtc >= FleetMenuRetryInterval;
+            var allowFleetMenuClick =
+                DateTime.UtcNow - lastFleetMenuClickUtc >= FleetMenuRetryInterval;
+            var orderCreatedByCurrentFlow = _fleetOrderSubmissionStarted ? "true" : "false";
             string? result;
             try
             {
@@ -3998,6 +4026,7 @@ public partial class RntrcPortalWindow : Window
                     const fleetMenu = [...document.querySelectorAll('a[href]')]
                       .find(element => visible(element) && textOf(element) === 'GERENCIAMENTODEFROTA');
                     if (fleetMenu) {
+                      if (!{{(allowFleetMenuClick ? "true" : "false")}}) return 'fleet_menu_visible';
                       fleetMenu.click();
                       return 'fleet_menu_clicked';
                     }
@@ -4005,6 +4034,7 @@ public partial class RntrcPortalWindow : Window
                     const transporterMenu = [...document.querySelectorAll('a, button')]
                       .find(element => visible(element) && textOf(element) === 'TRANSPORTADOR');
                     if (!transporterMenu) return 'waiting_transporter_menu';
+                    if (!{{(allowTransporterMenuClick ? "true" : "false")}}) return 'transporter_menu_visible';
                     transporterMenu.click();
                     return 'transporter_menu_clicked';
                   }
@@ -4039,6 +4069,7 @@ public partial class RntrcPortalWindow : Window
             }
             else if (result == "order_submitted")
             {
+                _fleetOrderSubmissionStarted = true;
                 createOrderAttempts++;
                 lastCreateOrderClickUtc = DateTime.UtcNow;
                 ReportStatus(createOrderAttempts == 1
@@ -4051,10 +4082,12 @@ public partial class RntrcPortalWindow : Window
             }
             else if (result == "transporter_menu_clicked")
             {
+                lastTransporterMenuClickUtc = DateTime.UtcNow;
                 ReportStatus("Abrindo automaticamente o menu Transportador.");
             }
             else if (result == "fleet_menu_clicked")
             {
+                lastFleetMenuClickUtc = DateTime.UtcNow;
                 ReportStatus("Abrindo automaticamente Gerenciamento de Frota.");
             }
             else if (result == "cnpj_option_missing")
@@ -4069,20 +4102,14 @@ public partial class RntrcPortalWindow : Window
 
             if (result == "create_order_visible" &&
                 createOrderAttempts >= StandardActionAttempts &&
-                DateTime.UtcNow - lastCreateOrderClickUtc >= StandardActionRetryInterval)
+                DateTime.UtcNow - lastCreateOrderClickUtc >= FleetOrderSubmitRetryInterval &&
+                !maximumCreateWaitReported)
             {
-                if (finalAttempt)
-                {
-                    _automationPaused = true;
-                    ReportStatus(
-                        $"A ANTT não abriu o pedido após {StandardActionAttempts} tentativas no botão Criar Pedido " +
-                        $"e {MaximumWorkflowPathAttempts} execuções completas do caminho.",
-                        OperationStatus.Error,
-                        addToHistory: true);
-                    return FleetContextOutcome.DefinitiveFailure;
-                }
-
-                return FleetContextOutcome.RetryableFailure;
+                maximumCreateWaitReported = true;
+                ReportStatus(
+                    "O comando Criar Pedido já foi enviado nas tentativas de segurança. " +
+                    "Aguardando a resposta final da ANTT sem reiniciar a navegação antes do prazo completo.",
+                    OperationStatus.Information);
             }
 
             await Task.Delay(StandardPortalPollDelayMs);
@@ -4135,6 +4162,7 @@ public partial class RntrcPortalWindow : Window
                 foreach (var vehicle in pendingVehicles)
                 {
                     _currentIndex = FindVehicleIndex(vehicle);
+                    _startedVehicleKeys.Add(GetVehicleKey(vehicle));
                     UpdateVehicleCard();
                     ReportStatus(
                         $"Tentativa {processingAttempt}/{MaximumVehicleProcessingAttempts} — processando " +
@@ -4151,6 +4179,11 @@ public partial class RntrcPortalWindow : Window
                     var businessRejection = _handledBusinessRejections.Remove(GetVehicleKey(vehicle));
                     if (!await RecoverVehicleScreenAsync(vehicle))
                     {
+                        var abortMessage =
+                            $"O lote foi interrompido ao processar a placa {vehicle.Plate} porque a tela do pedido " +
+                            "não pôde ser recuperada com segurança. O pedido pode permanecer Em Cadastramento; " +
+                            "confira-o antes de iniciar outro.";
+                        MarkVehicleBatchAbort(abortMessage, vehicle);
                         _automaticBatchStarted = false;
                         _automationPaused = true;
                         PrepareButton.IsEnabled = true;
@@ -4193,9 +4226,9 @@ public partial class RntrcPortalWindow : Window
                         else
                         {
                             ReportStatus(
-                                $"A placa permaneceu com erro após {MaximumVehicleProcessingAttempts} tentativas, " +
-                                "mas a ANTT não exibiu uma mensagem com o motivo. As demais placas continuarão e " +
-                                "somente as alterações confirmadas serão finalizadas.",
+                                $"A placa passou por {MaximumVehicleProcessingAttempts} tentativas, mas o portal " +
+                                "não exibiu confirmação de sucesso nem uma mensagem de rejeição. As demais placas " +
+                                "continuarão e somente as alterações confirmadas serão finalizadas.",
                                 OperationStatus.Error,
                                 vehicle,
                                 addToHistory: true);
@@ -4242,6 +4275,44 @@ public partial class RntrcPortalWindow : Window
         }
 
         return _vehicles.Count;
+    }
+
+    private void MarkVehicleBatchAbort(
+        string failureMessage,
+        RntrcVehicleOperation? failedVehicle)
+    {
+        _batchFailureMessage = failureMessage;
+        var completedKeys = _completedVehicles
+            .Select(GetVehicleKey)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var failedVehicleKey = failedVehicle is null ? null : GetVehicleKey(failedVehicle);
+
+        foreach (var vehicle in _vehicles)
+        {
+            var vehicleKey = GetVehicleKey(vehicle);
+            if (completedKeys.Contains(vehicleKey) ||
+                _latestVehicleErrorMessages.ContainsKey(vehicleKey))
+            {
+                continue;
+            }
+
+            if (string.Equals(vehicleKey, failedVehicleKey, StringComparison.OrdinalIgnoreCase))
+            {
+                _latestVehicleErrorMessages[vehicleKey] = failureMessage;
+            }
+            else if (!_startedVehicleKeys.Contains(vehicleKey))
+            {
+                _latestVehicleErrorMessages[vehicleKey] =
+                    "Esta placa não chegou a ser processada porque o lote foi interrompido antes da sua vez. " +
+                    failureMessage;
+            }
+            else
+            {
+                _latestVehicleErrorMessages[vehicleKey] =
+                    "A placa chegou a ser tentada, mas o portal foi interrompido antes de fornecer uma confirmação conclusiva. " +
+                    failureMessage;
+            }
+        }
     }
 
     private bool IsOnVehicleOrderPage() =>
@@ -5479,6 +5550,7 @@ public partial class RntrcPortalWindow : Window
         var evaluationAttempts = 0;
         var extractAttempts = 0;
         var directFallbackAttempted = false;
+        var maximumExtractWaitReported = false;
         var lastEvaluationClickUtc = DateTime.MinValue;
         var lastExtractClickUtc = DateTime.MinValue;
 
@@ -5532,7 +5604,7 @@ public partial class RntrcPortalWindow : Window
             var allowEvaluationClick = evaluationAttempts < StandardActionAttempts &&
                 DateTime.UtcNow - lastEvaluationClickUtc >= StandardActionRetryInterval;
             var allowExtractClick = extractAttempts < StandardActionAttempts &&
-                DateTime.UtcNow - lastExtractClickUtc >= StandardActionRetryInterval;
+                DateTime.UtcNow - lastExtractClickUtc >= ExtractRequestRetryInterval;
 
             string? result;
             try
@@ -5699,16 +5771,14 @@ public partial class RntrcPortalWindow : Window
 
             if ((result is "extract_visible" or "mapped_extract_visible") &&
                 extractAttempts >= StandardActionAttempts &&
-                DateTime.UtcNow - lastExtractClickUtc >= StandardActionRetryInterval)
+                DateTime.UtcNow - lastExtractClickUtc >= ExtractRequestRetryInterval &&
+                !maximumExtractWaitReported)
             {
-                var failureMessage =
-                    $"O visualizador do extrato não abriu após {StandardActionAttempts} tentativas.";
-                if (!await SendEmailWithoutPdfAsync(failureMessage))
-                {
-                    _automationPaused = true;
-                    ReportStatus(failureMessage, OperationStatus.Error, addToHistory: true);
-                }
-                return;
+                maximumExtractWaitReported = true;
+                ReportStatus(
+                    "O comando Emitir Extrato já foi enviado nas tentativas de segurança. " +
+                    "Aguardando o PdfViewer até o encerramento do prazo completo.",
+                    OperationStatus.Information);
             }
 
             await Task.Delay(StandardPortalPollDelayMs);
@@ -6537,9 +6607,17 @@ public partial class RntrcPortalWindow : Window
                 var vehicleKey = GetVehicleKey(vehicle);
                 var succeeded = completedKeys.Contains(vehicleKey);
                 _latestVehicleErrorMessages.TryGetValue(vehicleKey, out var errorMessage);
-                var finalErrorMessage = string.IsNullOrWhiteSpace(errorMessage)
-                    ? _batchFailureMessage
-                    : errorMessage;
+                var finalErrorMessage = errorMessage;
+                if (!succeeded && string.IsNullOrWhiteSpace(finalErrorMessage))
+                {
+                    finalErrorMessage = _startedVehicleKeys.Contains(vehicleKey)
+                        ? "A placa foi tentada, mas o portal encerrou a etapa sem uma confirmação individual conclusiva."
+                        : "Esta placa não chegou a ser processada antes do encerramento do lote.";
+                    if (!string.IsNullOrWhiteSpace(_batchFailureMessage))
+                    {
+                        finalErrorMessage += " " + _batchFailureMessage;
+                    }
+                }
                 return new RntrcVehicleEmailResult(
                     vehicle,
                     succeeded,
@@ -7392,9 +7470,11 @@ public partial class RntrcPortalWindow : Window
             : null;
         // Mensagens gerais de envio/cancelamento não devem apagar o motivo
         // específico da recusa da placa no histórico e no e-mail.
-        if (status == OperationStatus.Error && vehicle is not null && !_emailDispatchInProgress)
+        var vehicleForError = vehicle ??
+            (_automaticBatchStarted && !_batchItemsCompleted ? processingVehicle : null);
+        if (status == OperationStatus.Error && vehicleForError is not null && !_emailDispatchInProgress)
         {
-            var vehicleKey = GetVehicleKey(vehicle);
+            var vehicleKey = GetVehicleKey(vehicleForError);
             if (!_latestVehicleErrorMessages.TryGetValue(vehicleKey, out var previous) ||
                 !IsAlreadyRegisteredMessage(previous) || IsAlreadyRegisteredMessage(message))
                 _latestVehicleErrorMessages[vehicleKey] = message;

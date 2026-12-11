@@ -150,6 +150,8 @@ public partial class MainWindow
         CooperadoPanel.SetStatus($"Preparando um pedido com {requests.Count} alteração(ões) de cooperado.");
         RntrcPortalWindow? portalWindow = null;
         IReadOnlyList<CooperadoOperationResult> confirmedCatalogChanges = [];
+        var performanceMeasurement = BeginCooperadoOrderPerformanceMeasurement(requests);
+        DateTime? portalExecutionFinishedAt = null;
         try
         {
             portalWindow = new RntrcPortalWindow(
@@ -161,6 +163,7 @@ public partial class MainWindow
             portalWindow.ProcessingStatusChanged += CooperadoPortal_ProcessingStatusChanged;
             SetActiveOperationPortalWindow(portalWindow);
             await ShowPortalWindowUntilClosedAsync(portalWindow);
+            portalExecutionFinishedAt = DateTime.Now;
             if (OperationWasInterrupted(portalWindow))
             {
                 return;
@@ -227,12 +230,23 @@ public partial class MainWindow
         }
         finally
         {
+            var wasInterrupted = _operationInterruptionRequested ||
+                portalWindow?.UserInterruptionRequested == true;
             if (ReferenceEquals(_activeOperationPortalWindow, portalWindow))
             {
                 SetActiveOperationPortalWindow(null);
             }
             if (portalWindow is not null) portalWindow.ProcessingStatusChanged -= CooperadoPortal_ProcessingStatusChanged;
             await CompleteRequestedInterruptionAsync();
+            var performanceResult = DescribeCooperadoOrderPerformanceResult(portalWindow, wasInterrupted);
+            var cooperadoResult = portalWindow?.CooperadoResult;
+            var performanceSucceeded = !wasInterrupted && cooperadoResult?.Succeeded == true &&
+                cooperadoResult.Operations.All(operation => operation.Succeeded);
+            _ = CompleteOrderPerformanceMeasurementAsync(
+                performanceMeasurement,
+                performanceSucceeded,
+                performanceResult,
+                wasInterrupted ? null : portalExecutionFinishedAt);
             _isRunning = false;
             UpdateFormState();
             await CooperadoPanel.RefreshAsync();
