@@ -46,10 +46,15 @@ public sealed record OrderPerformanceEntry(
         : $"{UserLabel} • {ComputerName}";
 
     public static bool IsPerformanceRecord(OperationRecord record) =>
-        record.Plate.StartsWith("PEDIDO —", StringComparison.OrdinalIgnoreCase) &&
+        (record.Plate.StartsWith("PEDIDO —", StringComparison.OrdinalIgnoreCase) ||
+         record.Plate.StartsWith("EXTRATO —", StringComparison.OrdinalIgnoreCase)) &&
         record.Message?.Contains("Medição:", StringComparison.OrdinalIgnoreCase) == true &&
-        (string.Equals(record.OperationLabel, "Abertura do pedido", StringComparison.OrdinalIgnoreCase) ||
+        (IsOpeningOperationLabel(record.OperationLabel) ||
          record.OperationLabel.StartsWith("Conclusão em ", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsOpeningOperationLabel(string operationLabel) =>
+        string.Equals(operationLabel, "Abertura do pedido", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(operationLabel, "Início da solicitação", StringComparison.OrdinalIgnoreCase);
 
     public static IReadOnlyList<OrderPerformanceEntry> BuildFromRecords(
         IEnumerable<OperationRecord> records)
@@ -162,7 +167,7 @@ public sealed record OrderPerformanceEntry(
             finishedAt,
             duration,
             itemCount,
-            string.Equals(record.OperationLabel, "Abertura do pedido", StringComparison.OrdinalIgnoreCase),
+            IsOpeningOperationLabel(record.OperationLabel),
             result.Success ? result.Groups["result"].Value.Trim() : string.Empty);
         return true;
     }

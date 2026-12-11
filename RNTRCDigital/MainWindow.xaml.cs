@@ -952,6 +952,11 @@ public partial class MainWindow : Window
         WorkflowStatusText.Text = "Sessão gov.br reutilizada; abrindo Emitir Documentos";
         WorkflowStatusText.Foreground = (Brush)FindResource("MutedText");
 
+        var performanceMeasurement = BeginExtractPerformanceMeasurement(
+            "Extrato manual",
+            "EXTRATO — SOLICITAÇÃO MANUAL");
+        DateTime? extractExecutionFinishedAt = null;
+
         var portalWindow = new RntrcPortalWindow(
             extractOnlyMode: true,
             hideAutomationWindow: !_isAdministrator,
@@ -966,6 +971,7 @@ public partial class MainWindow : Window
         try
         {
             await ShowPortalWindowUntilClosedAsync(portalWindow);
+            extractExecutionFinishedAt = DateTime.Now;
             if (OperationWasInterrupted(portalWindow))
             {
                 return;
@@ -1036,6 +1042,8 @@ public partial class MainWindow : Window
         }
         finally
         {
+            var wasInterrupted = _operationInterruptionRequested ||
+                portalWindow.UserInterruptionRequested;
             if (ReferenceEquals(_activeOperationPortalWindow, portalWindow))
             {
                 SetActiveOperationPortalWindow(null);
@@ -1043,6 +1051,11 @@ public partial class MainWindow : Window
             portalWindow.ActivityLogged -= PortalWindow_ActivityLogged;
             portalWindow.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
             await CompleteRequestedInterruptionAsync();
+            await CompleteOrderPerformanceMeasurementAsync(
+                performanceMeasurement,
+                !wasInterrupted && portalWindow.EmailSent && portalWindow.ExtractAttachedToEmail,
+                DescribeExtractPerformanceResult(portalWindow, wasInterrupted),
+                wasInterrupted ? null : extractExecutionFinishedAt);
             _isRunning = false;
             UpdateFormState();
             QueuePendingUpdateRestart();
@@ -1871,6 +1884,8 @@ public partial class MainWindow : Window
         var scheduleDescription = lease.IsCatchUp
             ? "recuperação do envio das 01:00 no primeiro login disponível"
             : $"atualização programada das {lease.ScheduledAt:HH:mm}";
+        var performanceMeasurement = BeginScheduledExtractPerformanceMeasurement(lease);
+        DateTime? extractExecutionFinishedAt = null;
         _isRunning = true;
         _portalHadError = false;
         UpdateFormState();
@@ -1902,6 +1917,7 @@ public partial class MainWindow : Window
         try
         {
             await ShowPortalWindowUntilClosedAsync(portalWindow);
+            extractExecutionFinishedAt = DateTime.Now;
             if (OperationWasInterrupted(portalWindow))
             {
                 resultMessage = $"A {scheduleDescription} foi interrompida pelo usuário.";
@@ -1966,6 +1982,8 @@ public partial class MainWindow : Window
         }
         finally
         {
+            var wasInterrupted = _operationInterruptionRequested ||
+                portalWindow.UserInterruptionRequested;
             if (ReferenceEquals(_activeOperationPortalWindow, portalWindow))
             {
                 SetActiveOperationPortalWindow(null);
@@ -1973,6 +1991,13 @@ public partial class MainWindow : Window
             portalWindow.ActivityLogged -= PortalWindow_ActivityLogged;
             portalWindow.ProcessingStatusChanged -= PortalWindow_ProcessingStatusChanged;
             await CompleteRequestedInterruptionAsync();
+            await CompleteOrderPerformanceMeasurementAsync(
+                performanceMeasurement,
+                !wasInterrupted &&
+                (portalWindow.ScheduledExtractAlreadyCovered ||
+                 portalWindow.EmailSent && portalWindow.ExtractAttachedToEmail),
+                DescribeExtractPerformanceResult(portalWindow, wasInterrupted, resultMessage),
+                wasInterrupted ? null : extractExecutionFinishedAt);
             try
             {
                 await _scheduledExtractCoordinatorService.CompleteAsync(

@@ -20,6 +20,11 @@ public partial class RntrcPortalWindow : Window
         DefinitiveFailure
     }
 
+    private sealed record PortalPerformanceSession(
+        string MeasurementId,
+        DateTime StartedAt,
+        Task OpeningRecordWriteTask);
+
     private const string PortalUrl = "https://rntrcdigital.antt.gov.br/";
     private const string CoopertralCnpjDigits = "86442720000122";
     private const string CoopertralRntrcNumber = "000426884";
@@ -118,6 +123,8 @@ public partial class RntrcPortalWindow : Window
     private bool _emailDispatchInProgress;
     private bool _directExtractDownloadInProgress;
     private bool _sendErrorReportAfterEmptyCancellation;
+    private PortalPerformanceSession? _errorReportExtractPerformance;
+    private bool _errorReportExtractPerformanceCompleted;
     private int _browserDownloadRetryCount;
     private int _existingOrderErrorCount;
     private bool _existingOrderRetryRequested;
@@ -346,6 +353,15 @@ public partial class RntrcPortalWindow : Window
         Closed -= Window_Closed;
         Loaded -= Window_Loaded;
         _termsAcceptanceCompletion?.TrySetResult(false);
+        if (_errorReportExtractPerformance is not null &&
+            !_errorReportExtractPerformanceCompleted)
+        {
+            _ = CompleteErrorReportExtractPerformanceAsync(
+                succeeded: false,
+                UserInterruptionRequested
+                    ? "solicitação de extrato interrompida pelo usuário."
+                    : "janela encerrada antes da confirmação do envio do extrato.");
+        }
         ReleaseBrowserResources();
     }
 
@@ -4777,6 +4793,7 @@ public partial class RntrcPortalWindow : Window
         _orderOwnershipMarked = false;
         _finalizationTriggered = true;
         _sendErrorReportAfterEmptyCancellation = true;
+        BeginErrorReportExtractPerformanceMeasurement();
         _automaticBatchStarted = false;
         PrepareButton.IsEnabled = false;
         ReportStatus(
@@ -4804,10 +4821,78 @@ public partial class RntrcPortalWindow : Window
         }
 
         _automationPaused = true;
+        const string failureMessage =
+            "O pedido vazio foi cancelado, mas não foi possível iniciar a consulta do extrato para enviar o relatório de erros.";
         ReportStatus(
-            "O pedido vazio foi cancelado, mas não foi possível iniciar a consulta do extrato para enviar o relatório de erros.",
+            failureMessage,
             OperationStatus.Error,
             addToHistory: true);
+        await CompleteErrorReportExtractPerformanceAsync(
+            succeeded: false,
+            failureMessage);
+    }
+
+    private void BeginErrorReportExtractPerformanceMeasurement()
+    {
+        if (_errorReportExtractPerformance is not null)
+        {
+            return;
+        }
+
+        var startedAt = DateTime.Now;
+        var measurementId = Guid.NewGuid().ToString("N")[..12].ToUpperInvariant();
+        var openingRecord = new OperationRecord(
+            "EXTRATO — APÓS PEDIDO COM ERRO",
+            "Início da solicitação",
+            startedAt,
+            OperationStatus.Information,
+            $"Medição: {measurementId}. Tipo: Extrato após pedido com erro. " +
+            $"Início: {startedAt:dd/MM/yyyy HH:mm:ss.fff}. Itens: 1.",
+            GovUserName: _requestingGovUserName);
+        _errorReportExtractPerformance = new PortalPerformanceSession(
+            measurementId,
+            startedAt,
+            SavePortalPerformanceRecordAsync(openingRecord));
+    }
+
+    private async Task CompleteErrorReportExtractPerformanceAsync(
+        bool succeeded,
+        string resultSummary)
+    {
+        var session = _errorReportExtractPerformance;
+        if (session is null || _errorReportExtractPerformanceCompleted)
+        {
+            return;
+        }
+
+        _errorReportExtractPerformanceCompleted = true;
+        var finishedAt = DateTime.Now;
+        var duration = finishedAt - session.StartedAt;
+        await session.OpeningRecordWriteTask;
+        var completionRecord = new OperationRecord(
+            "EXTRATO — APÓS PEDIDO COM ERRO",
+            $"Conclusão em {OrderPerformanceEntry.FormatDuration(duration)}",
+            finishedAt,
+            succeeded ? OperationStatus.Success : OperationStatus.Error,
+            $"Medição: {session.MeasurementId}. Tipo: Extrato após pedido com erro. " +
+            $"Início: {session.StartedAt:dd/MM/yyyy HH:mm:ss.fff}. " +
+            $"Fim: {finishedAt:dd/MM/yyyy HH:mm:ss.fff}. " +
+            $"Duração total: {OrderPerformanceEntry.FormatDuration(duration)}. Itens: 1. " +
+            $"Resultado: {resultSummary}",
+            GovUserName: _requestingGovUserName);
+        await SavePortalPerformanceRecordAsync(completionRecord);
+    }
+
+    private async Task SavePortalPerformanceRecordAsync(OperationRecord record)
+    {
+        try
+        {
+            await _historyStorageService.SaveAsync(record);
+        }
+        catch
+        {
+            // A medição não pode interromper a emissão do extrato nem o envio do e-mail.
+        }
     }
 
     private async Task<bool> CloseVehicleFormIfOpenAsync(bool reportFailure = true)
@@ -6487,6 +6572,20 @@ public partial class RntrcPortalWindow : Window
                 historyPlateOverride: "E-mail " + PendingEmail.Id, historyOperationLabelOverride: "Envio de extrato");
         }
         finally { _emailDispatchInProgress = false; }
+        if (_sendErrorReportAfterEmptyCancellation)
+        {
+            var performanceSucceeded = EmailSent && ExtractAttachedToEmail;
+            var performanceResult = EmailSent
+                ? ExtractAttachedToEmail
+                    ? $"extrato obtido e e-mail confirmado pelo {EmailProviderName}."
+                    : $"e-mail confirmado pelo {EmailProviderName}, mas sem o PDF do extrato."
+                : string.IsNullOrWhiteSpace(EmailFailureMessage)
+                    ? "envio do relatório de erros encerrado sem confirmação."
+                    : "envio não confirmado: " + EmailFailureMessage;
+            await CompleteErrorReportExtractPerformanceAsync(
+                performanceSucceeded,
+                performanceResult);
+        }
         if (!UserInterruptionRequested || !_emailDispatchInProgress)
         {
             Close();

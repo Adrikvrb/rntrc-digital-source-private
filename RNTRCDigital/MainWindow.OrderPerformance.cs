@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using RNTRCDigital.Models;
+using RNTRCDigital.Services;
 
 namespace RNTRCDigital;
 
@@ -51,16 +52,38 @@ public partial class MainWindow
         return BeginOrderPerformanceMeasurement(category, displayLabel, requests.Count);
     }
 
+    private OrderPerformanceSession BeginExtractPerformanceMeasurement(
+        string category,
+        string displayLabel) =>
+        BeginOrderPerformanceMeasurement(
+            category,
+            displayLabel,
+            itemCount: 1,
+            openingOperationLabel: "Início da solicitação");
+
+    private OrderPerformanceSession BeginScheduledExtractPerformanceMeasurement(
+        ScheduledExtractLease lease)
+    {
+        var category = lease.IsCatchUp
+            ? "Recuperação do extrato das 01:00"
+            : $"Extrato agendado — {lease.ScheduledAt:HH:mm}";
+        var displayLabel = lease.IsCatchUp
+            ? "EXTRATO — RECUPERAÇÃO DAS 01:00"
+            : $"EXTRATO — AGENDADO {lease.ScheduledAt:HH:mm}";
+        return BeginExtractPerformanceMeasurement(category, displayLabel);
+    }
+
     private OrderPerformanceSession BeginOrderPerformanceMeasurement(
         string category,
         string displayLabel,
-        int itemCount)
+        int itemCount,
+        string openingOperationLabel = "Abertura do pedido")
     {
         var startedAt = DateTime.Now;
         var measurementId = Guid.NewGuid().ToString("N")[..12].ToUpperInvariant();
         var openingRecord = new OperationRecord(
             displayLabel,
-            "Abertura do pedido",
+            openingOperationLabel,
             startedAt,
             OperationStatus.Information,
             $"Medição: {measurementId}. Tipo: {category}. " +
@@ -199,5 +222,56 @@ public partial class MainWindow
         return result.Succeeded
             ? $"pedido finalizado pela ANTT; {confirmed} item(ns) confirmado(s) e {failed} com erro."
             : $"pedido não concluído pela ANTT; {confirmed} item(ns) confirmado(s) e {failed} com erro. {result.Message}";
+    }
+
+    private static string DescribeExtractPerformanceResult(
+        RntrcPortalWindow? portalWindow,
+        bool wasInterrupted,
+        string? contextualResult = null)
+    {
+        if (wasInterrupted)
+        {
+            return "solicitação de extrato interrompida pelo usuário.";
+        }
+
+        if (portalWindow is null)
+        {
+            return "execução encerrada antes da abertura da janela segura.";
+        }
+
+        if (portalWindow.AuthenticationRequired)
+        {
+            return "sessão gov.br expirada antes da conclusão do extrato.";
+        }
+
+        if (portalWindow.ScheduledExtractAlreadyCovered)
+        {
+            return string.IsNullOrWhiteSpace(contextualResult)
+                ? "horário já atendido por outro extrato; nenhum envio duplicado foi realizado."
+                : contextualResult;
+        }
+
+        if (portalWindow.EmailSent)
+        {
+            var attachmentResult = portalWindow.ExtractAttachedToEmail
+                ? "PDF anexado"
+                : "aviso enviado sem o PDF";
+            return $"e-mail confirmado pelo {portalWindow.EmailProviderName}; {attachmentResult}." +
+                   (string.IsNullOrWhiteSpace(contextualResult) ? "" : " " + contextualResult);
+        }
+
+        if (portalWindow.GmailFallbackOpened)
+        {
+            return "Gmail aberto para conclusão manual; envio automático não confirmado.";
+        }
+
+        if (!string.IsNullOrWhiteSpace(contextualResult))
+        {
+            return contextualResult;
+        }
+
+        return string.IsNullOrWhiteSpace(portalWindow.EmailFailureMessage)
+            ? "solicitação encerrada sem confirmação do envio do extrato."
+            : "envio não confirmado: " + portalWindow.EmailFailureMessage;
     }
 }

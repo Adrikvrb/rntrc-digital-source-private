@@ -18,7 +18,13 @@ public partial class OrderPerformanceView : UserControl
         "Pedido misto de placas",
         "Inclusão de cooperado",
         "Exclusão de cooperado",
-        "Pedido misto de cooperados"
+        "Pedido misto de cooperados",
+        "Extrato manual",
+        "Extrato agendado — 01:00",
+        "Extrato agendado — 11:00",
+        "Extrato agendado — 16:00",
+        "Recuperação do extrato das 01:00",
+        "Extrato após pedido com erro"
     ];
 
     private HistoryStorageService? _historyStorageService;
@@ -117,11 +123,11 @@ public partial class OrderPerformanceView : UserControl
         var end = EndDatePicker.SelectedDate?.Date ?? DateTime.Today;
         var dialog = new SaveFileDialog
         {
-            Title = "Exportar desempenho dos pedidos",
+            Title = "Exportar desempenho das execuções",
             Filter = "Arquivo CSV (*.csv)|*.csv",
             DefaultExt = ".csv",
             AddExtension = true,
-            FileName = $"Desempenho-Pedidos-{start:yyyyMMdd}-{end:yyyyMMdd}.csv"
+            FileName = $"Desempenho-Execucoes-{start:yyyyMMdd}-{end:yyyyMMdd}.csv"
         };
         if (dialog.ShowDialog(Window.GetWindow(this)) != true)
         {
@@ -196,7 +202,7 @@ public partial class OrderPerformanceView : UserControl
         csv.AppendLine(string.Join(';', new[]
         {
             "ID da medição",
-            "Tipo de pedido",
+            "Tipo de execução",
             "Status",
             "Início",
             "Fim",
