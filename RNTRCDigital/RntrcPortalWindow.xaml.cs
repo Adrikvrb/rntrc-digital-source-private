@@ -4482,6 +4482,28 @@ public partial class RntrcPortalWindow : Window
                   const expectedPlate = normalize({{plate}});
                   const expectedRenavam = normalize({{renavam}});
                   const expectedOperation = normalize({{operation}});
+                  const portalError = [...document.querySelectorAll([
+                    '.toast-error', '.toast-danger', '.alert-danger',
+                    '.notification-error', '.notify-error', '.swal2-error',
+                    '.validation-summary-errors', '.field-validation-error',
+                    '.text-danger', '[role="alert"]'
+                  ].join(','))]
+                    .filter(visible)
+                    .find(element => {
+                      const text = normalize(element.innerText || element.textContent);
+                      const errorStyle = element.matches([
+                        '.toast-error', '.toast-danger', '.alert-danger',
+                        '.notification-error', '.notify-error', '.swal2-error',
+                        '.validation-summary-errors', '.field-validation-error',
+                        '.text-danger'
+                      ].join(','));
+                      return text && (errorStyle ||
+                        /(ERRO|FALHA|INVALID|RECUSAD|NAO PERMITID|IMPOSSIVEL|INDISPONIVEL)/.test(text));
+                    });
+                  if (portalError) {
+                    return 'portal_error:' +
+                      String(portalError.innerText || portalError.textContent).trim().slice(0, 500);
+                  }
                   const recorded = [...document.querySelectorAll('table tr')].some(row => {
                     if (!row.querySelector('td')) return false;
                     const cells = [...row.querySelectorAll('td')].map(cell => normalize(cell.textContent));
@@ -4523,7 +4545,7 @@ public partial class RntrcPortalWindow : Window
     private async Task<bool> IsVehicleOperationRecordedAsync(RntrcVehicleOperation vehicle)
     {
         var state = await GetVehicleCommitStateAsync(vehicle);
-        return state?.StartsWith("recorded", StringComparison.Ordinal) == true;
+        return state == "recorded_ready";
     }
 
     private async Task<bool> WaitForVehicleCommitBarrierAsync(RntrcVehicleOperation vehicle)
@@ -4535,6 +4557,20 @@ public partial class RntrcPortalWindow : Window
         for (var attempt = 0; attempt < VehicleCommitPollAttempts && IsLoaded; attempt++)
         {
             var state = await GetVehicleCommitStateAsync(vehicle);
+            if (state?.StartsWith("portal_error:", StringComparison.Ordinal) == true)
+            {
+                var portalMessage = state["portal_error:".Length..].Trim();
+                ReportStatus(
+                    "A ANTT não confirmou a alteração: " +
+                    (string.IsNullOrWhiteSpace(portalMessage)
+                        ? "Erro ao executar a ação solicitada."
+                        : portalMessage),
+                    OperationStatus.Error,
+                    vehicle,
+                    addToHistory: true);
+                return false;
+            }
+
             if (state == "recorded_ready")
             {
                 recordedAtLeastOnce = true;
